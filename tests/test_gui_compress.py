@@ -299,7 +299,11 @@ def test_compress_original_preset_and_mrc_original_dpi_dropdowns_persist(
     w1.show()
 
     assert "original" in w1.compress_preset_buttons
+    assert w1.current_compress_options().preset == "balanced"
+    assert w1.compress_preset_buttons["balanced"].isChecked() is True
     assert w1.compress_preset_buttons["sharp-text"].text() == "Sharpest"
+    assert "2-49, 110, 115-399" in w1.page_range_input.placeholderText()
+    assert "2-49, 110, 115-399" in w1.compress_page_range_input.placeholderText()
     mask_values = [
         w1.compress_mask_dpi_combo.itemData(i)
         for i in range(w1.compress_mask_dpi_combo.count())

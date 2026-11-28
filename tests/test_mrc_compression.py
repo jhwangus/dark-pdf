@@ -726,3 +726,85 @@ def test_original_preset_and_original_mrc_dpi_preserve_native_resolution(
         == 0
     )
     assert dst_sharpest.is_file()
+
+
+def test_mrc_keeps_original_format_when_mrc_would_exceed_original_size(
+    tmp_path: Path,
+) -> None:
+    """When MRC would inflate a tiny/high-entropy scan, keep the original format."""
+    # Default preset is 'balanced'.
+    assert CompressionOptions().preset == "balanced"
+
+    # Build a flat page already heavily compressed (tiny JPEG Q20 noisy texture + text)
+    # so multi-layer MRC (high-res 1-bit mask + bg + fg) is larger than the original.
+    rng = np.random.default_rng(99)
+    h, w = 900, 600
+    noisy = rng.integers(140, 225, size=(h, w, 3), dtype=np.uint8)
+    for y in range(80, 820, 50):
+        cv2.putText(
+            noisy,
+            f"Noisy Compressed Line {y}",
+            (30, y),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.75,
+            (25, 25, 25),
+            2,
+            cv2.LINE_AA,
+        )
+
+    src = tmp_path / "tiny_noisy.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=144, height=216)  # 300 DPI
+    with io.BytesIO() as buf:
+        Image.fromarray(noisy, mode="RGB").save(buf, format="JPEG", quality=20)
+        page.insert_image(page.rect, stream=buf.getvalue())
+    doc.save(src)
+    doc.close()
+
+    # 1. Pure MRC compression: MRC would be larger -> keeps original page verbatim!
+    dst_pure = tmp_path / "tiny_noisy_pure_mrc.pdf"
+    stats_pure = compress_pdf(
+        src,
+        dst_pure,
+        CompressionOptions(strategy="mrc", preset="original"),
+    )
+    assert stats_pure.kept_original_pages == 1
+    assert stats_pure.mrc_pages == 0
+    with pymupdf.open(dst_pure) as odoc:
+        assert is_mrc_page(odoc, odoc[0]) is False
+        has_image_mask = any(
+            odoc.xref_get_key(im[0], "ImageMask")[1] == "true"
+            for im in odoc[0].get_images(full=True)
+        )
+        assert has_image_mask is False
+
+    # 2. MRC + Cleanup enabled: MRC would be larger -> falls back to original
+    # single-layer format (no /ImageMask) while applying cleanup & size budget.
+    dst_enh = tmp_path / "tiny_noisy_enh_mrc.pdf"
+    compress_pdf(
+        src,
+        dst_enh,
+        CompressionOptions(
+            strategy="mrc",
+            preset="original",
+            enhancement=EnhancementConfig(page_lightness=0.4, text_darkness=0.5),
+        ),
+    )
+    with pymupdf.open(dst_enh) as edoc:
+        assert is_mrc_page(edoc, edoc[0]) is False
+        has_image_mask = any(
+            edoc.xref_get_key(im[0], "ImageMask")[1] == "true"
+            for im in edoc[0].get_images(full=True)
+        )
+        assert has_image_mask is False
+
+    # 3. Multi-range comma + space page selection works end-to-end in compress_pdf.
+    src_multi = _create_flat_scanned_text_pdf(tmp_path / "multi_ranges.pdf", pages=5)
+    dst_multi = tmp_path / "multi_ranges_comp.pdf"
+    stats_multi = compress_pdf(
+        src_multi,
+        dst_multi,
+        CompressionOptions(strategy="mrc", preset="balanced", page_range="1-2, 4, 5-5"),
+    )
+    assert stats_multi.mrc_pages == 4
+    assert stats_multi.skipped_pages == 1

@@ -519,7 +519,11 @@ class MainWindow(QMainWindow):
 
         export_layout.addWidget(QLabel("Pages to Enhance (optional)", export_group))
         self.page_range_input = QLineEdit(export_group)
-        self.page_range_input.setPlaceholderText("All pages (e.g. 2-49)")
+        self.page_range_input.setPlaceholderText("All pages (e.g. 2-49, 110, 115-399)")
+        self.page_range_input.setToolTip(
+            "Comma-separated pages or ranges; spaces allowed "
+            "(e.g. 2-49, 110, 115-399). Leave blank for all pages."
+        )
         export_layout.addWidget(self.page_range_input)
 
         range_hint = QLabel(
@@ -746,7 +750,13 @@ class MainWindow(QMainWindow):
 
         output_layout.addWidget(QLabel("Pages to Compress (optional)", output_group))
         self.compress_page_range_input = QLineEdit(output_group)
-        self.compress_page_range_input.setPlaceholderText("All pages (e.g. 2-49)")
+        self.compress_page_range_input.setPlaceholderText(
+            "All pages (e.g. 2-49, 110, 115-399)"
+        )
+        self.compress_page_range_input.setToolTip(
+            "Comma-separated pages or ranges; spaces allowed "
+            "(e.g. 2-49, 110, 115-399). Leave blank for all pages."
+        )
         output_layout.addWidget(self.compress_page_range_input)
 
         comp_hint = QLabel(
@@ -1683,6 +1693,7 @@ class MainWindow(QMainWindow):
         self._last_compress_detail = ""
         rgb = render_page_rgb(page, dpi=_PREVIEW_DPI)
         self._current_original_rgb = rgb
+        self.preview.set_page_number(self._current_page_index + 1, len(self._doc))
         self.preview.set_original_image(rgb, reset_view=reset_view)
         self._update_dpi_display()
         self.statusBar().showMessage(

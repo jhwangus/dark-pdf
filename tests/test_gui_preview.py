@@ -74,6 +74,8 @@ def test_open_document_renders_side_by_side_and_navigates_pages(
     assert window.page_count == 2
     assert window.current_page_index == 0
     assert window.page_count_label.text() == "/ 2"
+    assert window.preview.page_header_label.text() == "Page 1 of 2"
+    assert window.preview.page_header_label.isVisible() is True
     assert window.preview.original_view.has_pixmap()
     assert window.preview.enhanced_view.has_pixmap()
     assert not window.prev_button.isEnabled()
@@ -88,6 +90,7 @@ def test_open_document_renders_side_by_side_and_navigates_pages(
 
     assert window.current_page_index == 1
     assert window.page_spinbox.value() == 2
+    assert window.preview.page_header_label.text() == "Page 2 of 2"
     assert window.prev_button.isEnabled()
     assert not window.next_button.isEnabled()
     assert window.last_enhanced_rgb is not None
@@ -98,6 +101,7 @@ def test_open_document_renders_side_by_side_and_navigates_pages(
         window.page_spinbox.setValue(1)
 
     assert window.current_page_index == 0
+    assert window.preview.page_header_label.text() == "Page 1 of 2"
 
 
 def test_drag_and_drop_opens_pdf(qtbot: QtBot, tmp_path: Path) -> None:

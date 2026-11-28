@@ -129,7 +129,8 @@ def parse_page_range(spec: str | None, page_count: int) -> frozenset[int]:
         raise ValueError("Cannot select pages from an empty document.")
 
     selected: set[int] = set()
-    parts = spec.split(",")
+    normalized = spec.replace("\u2013", "-").replace("\u2014", "-")
+    parts = normalized.split(",")
     for raw_part in parts:
         token = raw_part.strip()
         if not token:
