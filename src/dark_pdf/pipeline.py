@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import io
 import math
 import os
 import tempfile
@@ -13,14 +12,17 @@ from typing import Any
 
 import numpy as np
 import pymupdf
-from PIL import Image
 
+from dark_pdf.compression import (
+    COMPRESSION_LABELS,
+    CompressionMode,
+    encode_page_image,
+)
 from dark_pdf.enhancer import EnhancementConfig, RGBImage, enhance_page_image
 
 ProgressCallback = Callable[[int, int], None]
 CancelCheck = Callable[[], bool]
 
-_JPEG_QUALITY = 88
 _STORE_SHRINK_INTERVAL = 16
 DEFAULT_VECTOR_DPI = 200
 _MIN_ORIGINAL_DPI = 72
@@ -58,20 +60,31 @@ class ExportOptions:
             When provided, only those pages are enhanced while all other pages
             remain untouched in the exported document. ``None`` or blank means
             enhance all pages.
+        compression: Output image compression mode (default ``"match"``).
+        auto_grayscale: When ``True``, automatically encode monochrome pages as
+            1-channel grayscale even when ``enhancement.grayscale`` is ``False``.
     """
 
     dpi: int | None = None
     enhancement: EnhancementConfig = field(default_factory=EnhancementConfig)
     page_range: str | None = None
+    compression: CompressionMode = "match"
+    auto_grayscale: bool = True
 
     def __post_init__(self) -> None:
         """Validate export options.
 
         Raises:
-            ValueError: If ``dpi`` is specified and not a positive integer.
+            ValueError: If ``dpi`` is specified and not a positive integer, or
+                ``compression`` is not a known compression mode.
         """
         if self.dpi is not None and self.dpi <= 0:
             raise ValueError(f"dpi must be a positive integer, got {self.dpi}")
+        if self.compression not in COMPRESSION_LABELS:
+            valid = ", ".join(COMPRESSION_LABELS.keys())
+            raise ValueError(
+                f"Unknown compression mode {self.compression!r}. Valid: {valid}"
+            )
 
 
 def parse_page_range(spec: str | None, page_count: int) -> frozenset[int]:
@@ -229,6 +242,56 @@ def detect_page_original_dpi(page: pymupdf.Page) -> int | None:
     return max(_MIN_ORIGINAL_DPI, min(_MAX_ORIGINAL_DPI, detected))
 
 
+def detect_page_original_image_bytes(
+    doc: pymupdf.Document,
+    page: pymupdf.Page,
+) -> int | None:
+    """Return the encoded byte size of a page's dominant embedded raster image.
+
+    Uses ``doc.xref_stream_raw`` to measure stored stream size in O(1) without
+    decompressing the image.
+
+    Args:
+        doc: Owning PyMuPDF document.
+        page: Page to inspect.
+
+    Returns:
+        Byte length of the dominant embedded image stream, or ``None`` for a
+        pure vector page with no dominant raster scan.
+    """
+    page_area = float(page.rect.width) * float(page.rect.height)
+    if page_area <= 0.0:
+        return None
+
+    best_area = 0.0
+    best_xref = 0
+    images: list[dict[str, Any]] = page.get_image_info(xrefs=True)
+    for info in images:
+        xref = int(info.get("xref", 0))
+        bbox = info.get("bbox")
+        if xref <= 0 or bbox is None:
+            continue
+        bbox_w = abs(float(bbox[2]) - float(bbox[0]))
+        bbox_h = abs(float(bbox[3]) - float(bbox[1]))
+        area = bbox_w * bbox_h
+        if area > best_area:
+            best_area = area
+            best_xref = xref
+
+    if (
+        best_xref <= 0
+        or best_area <= 0.0
+        or (best_area / page_area) < _MIN_DOMINANT_IMAGE_AREA_RATIO
+    ):
+        return None
+
+    try:
+        raw_stream = doc.xref_stream_raw(best_xref)
+    except Exception:  # noqa: BLE001
+        return None
+    return len(raw_stream) if raw_stream else None
+
+
 def resolve_page_export_dpi(
     page: pymupdf.Page,
     requested_dpi: int | None,
@@ -264,35 +327,6 @@ def render_page_rgb(page: pymupdf.Page, dpi: int) -> RGBImage:
         .reshape(pix.height, pix.width, 3)
         .copy()
     )
-
-
-def _encode_page_image(rgb: RGBImage, *, grayscale: bool) -> bytes:
-    """Encode an enhanced page as quality-88 JPEG, or lossless PNG if smaller.
-
-    Args:
-        rgb: Enhanced ``(H, W, 3)`` ``uint8`` RGB array.
-        grayscale: If ``True``, encode as single-channel 8-bit grayscale.
-
-    Returns:
-        The smaller of the quality-88 JPEG and lossless PNG payloads.
-    """
-    image = (
-        Image.fromarray(rgb[:, :, 0], mode="L")
-        if grayscale
-        else Image.fromarray(rgb, mode="RGB")
-    )
-    try:
-        with io.BytesIO() as jpeg_buf:
-            image.save(jpeg_buf, format="JPEG", quality=_JPEG_QUALITY, optimize=True)
-            jpeg_bytes = jpeg_buf.getvalue()
-
-        with io.BytesIO() as png_buf:
-            image.save(png_buf, format="PNG")
-            png_bytes = png_buf.getvalue()
-    finally:
-        image.close()
-
-    return png_bytes if len(png_bytes) < len(jpeg_bytes) else jpeg_bytes
 
 
 def _direction_to_rotate(dir_vec: tuple[float, float]) -> int:
@@ -465,9 +499,17 @@ def enhance_pdf(
                             np.rot90(enhanced_rgb, k=rotation // 90)
                         )
 
-                    image_bytes = _encode_page_image(
+                    target_bytes = (
+                        detect_page_original_image_bytes(src_doc, src_page)
+                        if opts.compression == "match"
+                        else None
+                    )
+                    image_bytes = encode_page_image(
                         enhanced_rgb,
+                        mode=opts.compression,
                         grayscale=opts.enhancement.grayscale,
+                        auto_grayscale=opts.auto_grayscale,
+                        target_bytes=target_bytes,
                     )
                     del enhanced_rgb
 

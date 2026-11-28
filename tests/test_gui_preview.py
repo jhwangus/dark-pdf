@@ -238,7 +238,7 @@ def test_dpi_headers_dropdown_options_and_low_dpi_preview(
     # Page 2: pure vector page -> Original (Vector), Enhanced (200 DPI).
     p2 = doc.new_page(width=288, height=360)
     p2.insert_text(pymupdf.Point(40, 100), "Vector page", fontsize=14)
-    doc.save(src)
+    doc.save(src, deflate=True)
     doc.close()
 
     window = MainWindow()
@@ -257,8 +257,10 @@ def test_dpi_headers_dropdown_options_and_low_dpi_preview(
 
     page1_dpi = window.current_page_original_dpi
     assert page1_dpi == 300
-    assert window.preview.original_header_label.text() == "Original (300 DPI)"
-    assert window.preview.enhanced_header_label.text() == "Enhanced (300 DPI)"
+    assert window.preview.original_header_label.text().startswith("Original (300 DPI, ")
+    assert "KB)" in window.preview.original_header_label.text()
+    assert window.preview.enhanced_header_label.text().startswith("Enhanced (300 DPI, ")
+    assert "KB)" in window.preview.enhanced_header_label.text()
     assert "300 DPI" in window.dpi_combo.itemText(0)
     assert window.last_enhanced_rgb is not None
     high_dpi_preview = window.last_enhanced_rgb.copy()
@@ -268,8 +270,8 @@ def test_dpi_headers_dropdown_options_and_low_dpi_preview(
     with qtbot.waitSignal(window.preview_updated, timeout=5000):
         window.set_selected_dpi(72)
 
-    assert window.preview.original_header_label.text() == "Original (300 DPI)"
-    assert window.preview.enhanced_header_label.text() == "Enhanced (72 DPI)"
+    assert window.preview.original_header_label.text().startswith("Original (300 DPI, ")
+    assert window.preview.enhanced_header_label.text().startswith("Enhanced (72 DPI, ")
     assert window.last_enhanced_rgb is not None
     assert window.last_enhanced_rgb.shape == high_dpi_preview.shape
     assert not np.array_equal(window.last_enhanced_rgb, high_dpi_preview)
@@ -283,5 +285,5 @@ def test_dpi_headers_dropdown_options_and_low_dpi_preview(
     page2_dpi = window.current_page_original_dpi
     assert page2_dpi is None
     assert window.preview.original_header_label.text() == "Original (Vector)"
-    assert window.preview.enhanced_header_label.text() == "Enhanced (200 DPI)"
+    assert window.preview.enhanced_header_label.text().startswith("Enhanced (200 DPI, ")
     assert "Vector" in window.dpi_combo.itemText(0)

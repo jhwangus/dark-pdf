@@ -9,6 +9,11 @@ import cv2
 import numpy as np
 from PySide6.QtCore import QObject, QRunnable, Signal
 
+from dark_pdf.compression import (
+    CompressionMode,
+    apply_quantization_preview,
+    estimate_export_page_bytes,
+)
 from dark_pdf.enhancer import EnhancementConfig, RGBImage, enhance_page_image
 from dark_pdf.pipeline import ExportCancelledError, ExportOptions, enhance_pdf
 
@@ -16,12 +21,12 @@ from dark_pdf.pipeline import ExportCancelledError, ExportOptions, enhance_pdf
 class PreviewWorkerSignals(QObject):
     """Signals emitted by :class:`PreviewEnhancementWorker`."""
 
-    finished = Signal(int, object)
+    finished = Signal(int, object, int, bool)
     failed = Signal(int, str)
 
 
 class PreviewEnhancementWorker(QRunnable):
-    """Runs ``enhance_page_image`` off the UI thread with a request generation ID."""
+    """Runs page enhancement, preview quantization, and size estimation off-thread."""
 
     def __init__(
         self,
@@ -29,7 +34,11 @@ class PreviewEnhancementWorker(QRunnable):
         original_rgb: RGBImage,
         config: EnhancementConfig,
         *,
-        preview_scale: float = 1.0,
+        preview_dpi: int = 150,
+        target_export_dpi: int = 200,
+        compression: CompressionMode = "match",
+        auto_grayscale: bool = True,
+        original_page_bytes: int | None = None,
     ) -> None:
         super().__init__()
         self.setAutoDelete(False)
@@ -37,37 +46,71 @@ class PreviewEnhancementWorker(QRunnable):
         self._request_id = request_id
         self._original_rgb = original_rgb
         self._config = config
-        self._preview_scale = max(0.05, min(1.0, preview_scale))
+        self._preview_dpi = max(1, preview_dpi)
+        self._target_export_dpi = max(1, target_export_dpi)
+        self._compression: CompressionMode = compression
+        self._auto_grayscale = auto_grayscale
+        self._original_page_bytes = original_page_bytes
 
     def run(self) -> None:
-        """Enhance the cached page image and emit completion or error signals."""
+        """Enhance, quantize for preview, estimate exported bytes, and emit signals."""
         try:
             source = self._original_rgb
             orig_h, orig_w = source.shape[:2]
-            if self._preview_scale < 0.999:
-                scaled_w = max(1, int(round(orig_w * self._preview_scale)))
-                scaled_h = max(1, int(round(orig_h * self._preview_scale)))
+            preview_scale = min(1.0, self._target_export_dpi / float(self._preview_dpi))
+            eff_preview_dpi = min(self._preview_dpi, self._target_export_dpi)
+
+            if preview_scale < 0.999:
+                scaled_w = max(1, int(round(orig_w * preview_scale)))
+                scaled_h = max(1, int(round(orig_h * preview_scale)))
                 working: RGBImage = np.asarray(
                     cv2.resize(
                         source, (scaled_w, scaled_h), interpolation=cv2.INTER_AREA
                     ),
                     dtype=np.uint8,
                 )
-                enhanced_small = enhance_page_image(working, self._config)
-                enhanced: RGBImage = np.asarray(
+                enhanced_native = enhance_page_image(working, self._config)
+                quantized_native = apply_quantization_preview(
+                    enhanced_native,
+                    self._compression,
+                    grayscale=self._config.grayscale,
+                )
+                upscale_interp = (
+                    cv2.INTER_NEAREST
+                    if self._compression in ("bw1", "gray4")
+                    else cv2.INTER_LINEAR
+                )
+                preview_rgb: RGBImage = np.asarray(
                     cv2.resize(
-                        enhanced_small,
+                        quantized_native,
                         (orig_w, orig_h),
-                        interpolation=cv2.INTER_LINEAR,
+                        interpolation=upscale_interp,
                     ),
                     dtype=np.uint8,
                 )
             else:
-                enhanced = enhance_page_image(source, self._config)
+                enhanced_native = enhance_page_image(source, self._config)
+                preview_rgb = apply_quantization_preview(
+                    enhanced_native,
+                    self._compression,
+                    grayscale=self._config.grayscale,
+                )
+
+            estimated_bytes, is_approx = estimate_export_page_bytes(
+                enhanced_native,
+                preview_dpi=eff_preview_dpi,
+                target_export_dpi=self._target_export_dpi,
+                mode=self._compression,
+                grayscale=self._config.grayscale,
+                auto_grayscale=self._auto_grayscale,
+                original_page_bytes=self._original_page_bytes,
+            )
         except Exception as exc:  # noqa: BLE001
             self.signals.failed.emit(self._request_id, str(exc))
             return
-        self.signals.finished.emit(self._request_id, enhanced)
+        self.signals.finished.emit(
+            self._request_id, preview_rgb, estimated_bytes, is_approx
+        )
 
 
 class ExportWorkerSignals(QObject):

@@ -55,6 +55,8 @@ def test_settings_persist_geometry_folder_controls_preset_and_dpi(
         window_one.apply_preset("high-contrast")
 
     window_one.set_selected_dpi(300)
+    window_one.set_selected_compression("gray4")
+    window_one.auto_grayscale_checkbox.setChecked(False)
     assert window_one.active_preset == "high-contrast"
     assert window_one.preset_buttons["high-contrast"].isChecked()
     expected_geometry = window_one.saveGeometry()
@@ -74,6 +76,8 @@ def test_settings_persist_geometry_folder_controls_preset_and_dpi(
     assert window_two.active_preset == "high-contrast"
     assert window_two.preset_buttons["high-contrast"].isChecked()
     assert window_two.selected_dpi() == 300
+    assert window_two.selected_compression() == "gray4"
+    assert window_two.auto_grayscale_checkbox.isChecked() is False
 
     # Open dialog starts in the persisted last_open_dir.
     seen_dirs: list[str] = []

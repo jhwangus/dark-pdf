@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 
+from dark_pdf.compression import COMPRESSION_LABELS, CompressionMode
 from dark_pdf.enhancer import PRESETS, EnhancementConfig, get_preset
 from dark_pdf.pipeline import ExportOptions, enhance_pdf
 
@@ -112,6 +113,21 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--compression",
+        choices=tuple(COMPRESSION_LABELS.keys()),
+        default="match",
+        help="Image compression mode for exported pages (default: match).",
+    )
+    parser.add_argument(
+        "--auto-grayscale",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Automatically encode monochrome pages as 1-channel grayscale "
+            "(default: enabled)."
+        ),
+    )
+    parser.add_argument(
         "--pages",
         "--page-range",
         dest="page_range",
@@ -187,10 +203,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         config = _resolve_enhancement_config(args)
+        compression: CompressionMode = args.compression
         options = ExportOptions(
             dpi=args.dpi,
             enhancement=config,
             page_range=args.page_range,
+            compression=compression,
+            auto_grayscale=bool(args.auto_grayscale),
         )
         saved_path = enhance_pdf(
             input_path,

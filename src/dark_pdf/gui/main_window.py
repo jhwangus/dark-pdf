@@ -38,6 +38,7 @@ from PySide6.QtWidgets import (
 )
 
 from dark_pdf.cli import default_output_path
+from dark_pdf.compression import COMPRESSION_LABELS, CompressionMode
 from dark_pdf.enhancer import (
     PRESET_LABELS,
     PRESETS,
@@ -52,6 +53,7 @@ from dark_pdf.pipeline import (
     ExportOptions,
     PdfAuthenticationError,
     detect_page_original_dpi,
+    detect_page_original_image_bytes,
     open_pdf,
     parse_page_range,
     render_page_rgb,
@@ -159,8 +161,11 @@ class MainWindow(QMainWindow):
         self._document_password: str | None = None
         self._current_page_index: int = 0
         self._current_page_original_dpi: int | None = None
+        self._current_page_original_bytes: int | None = None
         self._current_original_rgb: RGBImage | None = None
         self._last_enhanced_rgb: RGBImage | None = None
+        self._last_estimated_bytes: int | None = None
+        self._last_estimated_approx: bool = False
         self._preview_request_id: int = 0
         self._updating_controls: bool = False
         self._active_export_worker: PdfExportWorker | None = None
@@ -213,6 +218,11 @@ class MainWindow(QMainWindow):
     def last_enhanced_rgb(self) -> RGBImage | None:
         """Return the most recently rendered enhanced preview RGB array."""
         return self._last_enhanced_rgb
+
+    @property
+    def last_estimated_bytes(self) -> int | None:
+        """Return the most recent estimated enhanced page size in bytes."""
+        return self._last_estimated_bytes
 
     @property
     def is_exporting(self) -> bool:
@@ -365,6 +375,20 @@ class MainWindow(QMainWindow):
         self.dpi_combo.currentIndexChanged.connect(self._on_dpi_changed)
         export_layout.addWidget(self.dpi_combo)
 
+        export_layout.addWidget(QLabel("Compression", export_group))
+        self.compression_combo = QComboBox(export_group)
+        for mode_key, mode_label in COMPRESSION_LABELS.items():
+            self.compression_combo.addItem(mode_label, mode_key)
+        self.compression_combo.currentIndexChanged.connect(self._on_compression_changed)
+        export_layout.addWidget(self.compression_combo)
+
+        self.auto_grayscale_checkbox = QCheckBox(
+            "Auto-grayscale monochrome pages", export_group
+        )
+        self.auto_grayscale_checkbox.setChecked(True)
+        self.auto_grayscale_checkbox.toggled.connect(self._on_auto_grayscale_toggled)
+        export_layout.addWidget(self.auto_grayscale_checkbox)
+
         export_layout.addWidget(QLabel("Pages to Enhance (optional)", export_group))
         self.page_range_input = QLineEdit(export_group)
         self.page_range_input.setPlaceholderText("All pages (e.g. 2-49)")
@@ -456,9 +480,22 @@ class MainWindow(QMainWindow):
         self._set_active_preset_indicator(restored_preset)
 
         saved_dpi = _read_dpi_setting(self._settings, "export/dpi")
+        raw_comp = self._settings.value("export/compression")
+        saved_comp: CompressionMode = "match"
+        if isinstance(raw_comp, str):
+            for mode_key in COMPRESSION_LABELS:
+                if raw_comp == mode_key:
+                    saved_comp = mode_key
+                    break
+        saved_auto_gray = _read_bool_setting(
+            self._settings, "export/auto_grayscale", True
+        )
+
         self._updating_controls = True
         try:
             self.set_selected_dpi(saved_dpi)
+            self.set_selected_compression(saved_comp)
+            self.auto_grayscale_checkbox.setChecked(saved_auto_gray)
         finally:
             self._updating_controls = False
 
@@ -480,6 +517,10 @@ class MainWindow(QMainWindow):
         self._settings.setValue(
             "export/dpi",
             _ORIGINAL_DPI_SETTING if selected_dpi is None else selected_dpi,
+        )
+        self._settings.setValue("export/compression", self.selected_compression())
+        self._settings.setValue(
+            "export/auto_grayscale", self.auto_grayscale_checkbox.isChecked()
         )
         self._settings.sync()
 
@@ -552,6 +593,22 @@ class MainWindow(QMainWindow):
             return self._current_page_original_dpi
         return DEFAULT_VECTOR_DPI
 
+    def selected_compression(self) -> CompressionMode:
+        """Return the currently selected export compression mode."""
+        data = self.compression_combo.currentData()
+        if isinstance(data, str):
+            for mode_key in COMPRESSION_LABELS:
+                if data == mode_key:
+                    return mode_key
+        return "match"
+
+    def set_selected_compression(self, mode: CompressionMode) -> None:
+        """Select ``mode`` in the Compression dropdown."""
+        for idx in range(self.compression_combo.count()):
+            if self.compression_combo.itemData(idx) == mode:
+                self.compression_combo.setCurrentIndex(idx)
+                return
+
     def _update_dpi_display(self) -> None:
         """Sync the inline Original DPI dropdown text and side-by-side pane headers."""
         if self._doc is None:
@@ -566,6 +623,9 @@ class MainWindow(QMainWindow):
             self.preview.set_dpi_labels(
                 self._current_page_original_dpi,
                 self.effective_page_dpi(),
+                original_bytes=self._current_page_original_bytes,
+                enhanced_bytes=self._last_estimated_bytes,
+                enhanced_bytes_approximate=self._last_estimated_approx,
             )
 
     def current_export_options(self) -> ExportOptions:
@@ -575,6 +635,8 @@ class MainWindow(QMainWindow):
             dpi=self.selected_dpi(),
             enhancement=self.current_config(),
             page_range=raw_range if raw_range else None,
+            compression=self.selected_compression(),
+            auto_grayscale=self.auto_grayscale_checkbox.isChecked(),
         )
 
     def _apply_config_to_controls(self, config: EnhancementConfig) -> None:
@@ -821,6 +883,11 @@ class MainWindow(QMainWindow):
             return
         page = self._doc[self._current_page_index]
         self._current_page_original_dpi = detect_page_original_dpi(page)
+        self._current_page_original_bytes = detect_page_original_image_bytes(
+            self._doc, page
+        )
+        self._last_estimated_bytes = None
+        self._last_estimated_approx = False
         rgb = render_page_rgb(page, dpi=_PREVIEW_DPI)
         self._current_original_rgb = rgb
         self.preview.set_original_image(rgb, reset_view=reset_view)
@@ -849,12 +916,15 @@ class MainWindow(QMainWindow):
         config = self.current_config()
 
         target_dpi = self.effective_page_dpi()
-        preview_scale = min(1.0, target_dpi / float(_PREVIEW_DPI))
         worker = PreviewEnhancementWorker(
             request_id=request_id,
             original_rgb=self._current_original_rgb,
             config=config,
-            preview_scale=preview_scale,
+            preview_dpi=_PREVIEW_DPI,
+            target_export_dpi=target_dpi,
+            compression=self.selected_compression(),
+            auto_grayscale=self.auto_grayscale_checkbox.isChecked(),
+            original_page_bytes=self._current_page_original_bytes,
         )
         worker.signals.finished.connect(self._on_preview_ready)
         worker.signals.failed.connect(self._on_preview_failed)
@@ -863,7 +933,13 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Updating preview...")
         self._thread_pool.start(worker)
 
-    def _on_preview_ready(self, request_id: int, enhanced_obj: object) -> None:
+    def _on_preview_ready(
+        self,
+        request_id: int,
+        enhanced_obj: object,
+        estimated_bytes: int,
+        is_approximate: bool,
+    ) -> None:
         """Display the worker's enhanced preview if it matches the latest request."""
         self._active_preview_workers.pop(request_id, None)
         if request_id != self._preview_request_id:
@@ -872,7 +948,10 @@ class MainWindow(QMainWindow):
             return
         enhanced_rgb: RGBImage = enhanced_obj
         self._last_enhanced_rgb = enhanced_rgb
+        self._last_estimated_bytes = estimated_bytes
+        self._last_estimated_approx = is_approximate
         self.preview.set_enhanced_image(enhanced_rgb, reset_view=False)
+        self._update_dpi_display()
         if self._doc is not None and not self.is_exporting:
             self.statusBar().showMessage(
                 f"Page {self._current_page_index + 1} of {len(self._doc)} ready."
@@ -915,6 +994,8 @@ class MainWindow(QMainWindow):
         self.fit_width_button.setEnabled(has_doc)
         self.export_button.setEnabled(has_doc and not exporting)
         self.dpi_combo.setEnabled(not exporting)
+        self.compression_combo.setEnabled(not exporting)
+        self.auto_grayscale_checkbox.setEnabled(not exporting)
         self.page_range_input.setEnabled(has_doc and not exporting)
 
     def _on_open_shortcut(self) -> None:
@@ -976,6 +1057,14 @@ class MainWindow(QMainWindow):
 
     def _on_dpi_changed(self, _index: int) -> None:
         self._update_dpi_display()
+        if not self._updating_controls and self._doc is not None:
+            self._schedule_preview_update(immediate=True)
+
+    def _on_compression_changed(self, _index: int) -> None:
+        if not self._updating_controls and self._doc is not None:
+            self._schedule_preview_update(immediate=True)
+
+    def _on_auto_grayscale_toggled(self, _checked: bool) -> None:
         if not self._updating_controls and self._doc is not None:
             self._schedule_preview_update(immediate=True)
 

@@ -23,6 +23,15 @@ _MAX_ZOOM = 8.0
 _ZOOM_STEP = 1.2
 
 
+def _format_byte_size(num_bytes: int, *, approximate: bool = False) -> str:
+    """Format a byte count as a compact human-readable KB or MB label."""
+    prefix = "~" if approximate else ""
+    if num_bytes >= 1024 * 1024:
+        return f"{prefix}{num_bytes / (1024.0 * 1024.0):.1f} MB"
+    kb = max(1, int(round(num_bytes / 1024.0)))
+    return f"{prefix}{kb} KB"
+
+
 def rgb_to_qpixmap(rgb: RGBImage) -> QPixmap:
     """Convert an ``(H, W, 3)`` ``uint8`` RGB array to a standalone ``QPixmap``.
 
@@ -249,21 +258,47 @@ class SideBySidePreview(QWidget):
         layout.addWidget(view, stretch=1)
         return container, header
 
-    def set_dpi_labels(self, original_dpi: int | None, enhanced_dpi: int) -> None:
-        """Update the Original and Enhanced pane headers with current DPI info.
+    def set_dpi_labels(
+        self,
+        original_dpi: int | None,
+        enhanced_dpi: int,
+        *,
+        original_bytes: int | None = None,
+        enhanced_bytes: int | None = None,
+        enhanced_bytes_approximate: bool = False,
+    ) -> None:
+        """Update the Original and Enhanced pane headers with DPI and size info.
 
         Args:
             original_dpi: Detected original DPI of the active page, or ``None``
                 for a pure vector page.
             enhanced_dpi: Effective export DPI for the active page.
+            original_bytes: Stored byte size of the source page's dominant
+                raster image, if available.
+            enhanced_bytes: Estimated exported byte size of the enhanced page,
+                if available.
+            enhanced_bytes_approximate: When ``True``, prefix enhanced size
+                with ``~`` to indicate a scaled estimate.
         """
-        orig_text = (
-            f"Original ({original_dpi} DPI)"
-            if original_dpi is not None
-            else "Original (Vector)"
-        )
+        if original_dpi is not None and original_bytes is not None:
+            orig_text = (
+                f"Original ({original_dpi} DPI, {_format_byte_size(original_bytes)})"
+            )
+        elif original_dpi is not None:
+            orig_text = f"Original ({original_dpi} DPI)"
+        else:
+            orig_text = "Original (Vector)"
+
+        if enhanced_bytes is not None:
+            size_str = _format_byte_size(
+                enhanced_bytes, approximate=enhanced_bytes_approximate
+            )
+            enh_text = f"Enhanced ({enhanced_dpi} DPI, {size_str})"
+        else:
+            enh_text = f"Enhanced ({enhanced_dpi} DPI)"
+
         self.original_header_label.setText(orig_text)
-        self.enhanced_header_label.setText(f"Enhanced ({enhanced_dpi} DPI)")
+        self.enhanced_header_label.setText(enh_text)
 
     def set_original_image(self, rgb: RGBImage, *, reset_view: bool = True) -> None:
         """Display the original rendered page image."""
