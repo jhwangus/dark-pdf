@@ -52,8 +52,10 @@ from dark_pdf.pipeline import (
     DEFAULT_VECTOR_DPI,
     ExportOptions,
     PdfAuthenticationError,
+    detect_page_mrc_mask_bytes,
     detect_page_original_dpi,
     detect_page_original_image_bytes,
+    is_mrc_page,
     open_pdf,
     parse_page_range,
     render_page_rgb,
@@ -162,6 +164,8 @@ class MainWindow(QMainWindow):
         self._current_page_index: int = 0
         self._current_page_original_dpi: int | None = None
         self._current_page_original_bytes: int | None = None
+        self._current_page_is_mrc: bool = False
+        self._current_page_mrc_mask_bytes: int = 0
         self._current_original_rgb: RGBImage | None = None
         self._last_enhanced_rgb: RGBImage | None = None
         self._last_estimated_bytes: int | None = None
@@ -886,6 +890,12 @@ class MainWindow(QMainWindow):
         self._current_page_original_bytes = detect_page_original_image_bytes(
             self._doc, page
         )
+        self._current_page_is_mrc = is_mrc_page(self._doc, page)
+        self._current_page_mrc_mask_bytes = (
+            detect_page_mrc_mask_bytes(self._doc, page)
+            if self._current_page_is_mrc
+            else 0
+        )
         self._last_estimated_bytes = None
         self._last_estimated_approx = False
         rgb = render_page_rgb(page, dpi=_PREVIEW_DPI)
@@ -916,15 +926,23 @@ class MainWindow(QMainWindow):
         config = self.current_config()
 
         target_dpi = self.effective_page_dpi()
+        comp_mode = self.selected_compression()
+        mrc_in_place = (
+            self._current_page_is_mrc
+            and self.selected_dpi() is None
+            and comp_mode in ("match", "high", "balanced", "compact")
+        )
         worker = PreviewEnhancementWorker(
             request_id=request_id,
             original_rgb=self._current_original_rgb,
             config=config,
             preview_dpi=_PREVIEW_DPI,
             target_export_dpi=target_dpi,
-            compression=self.selected_compression(),
+            compression=comp_mode,
             auto_grayscale=self.auto_grayscale_checkbox.isChecked(),
             original_page_bytes=self._current_page_original_bytes,
+            mrc_in_place=mrc_in_place,
+            mrc_mask_bytes=self._current_page_mrc_mask_bytes,
         )
         worker.signals.finished.connect(self._on_preview_ready)
         worker.signals.failed.connect(self._on_preview_failed)

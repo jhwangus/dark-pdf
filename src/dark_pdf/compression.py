@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import io
+import zlib
 from typing import Literal
 
 import cv2
 import numpy as np
 from numpy.typing import NDArray
-from PIL import Image
+from PIL import Image, features
 
 from dark_pdf.enhancer import RGBImage
 
@@ -131,17 +132,15 @@ def _encode_jpeg_or_smaller_png(image: Image.Image, quality: int) -> bytes:
     return png_bytes if len(png_bytes) < len(jpeg_bytes) else jpeg_bytes
 
 
-def _encode_match_target(image: Image.Image, target_bytes: int) -> bytes:
+def _encode_match_jpeg_only(image: Image.Image, target_bytes: int) -> bytes:
     """Select the highest JPEG quality in ``[50, 88]`` fitting ``target_bytes``."""
     high_bytes = _save_jpeg(image, _MATCH_MAX_QUALITY)
     if len(high_bytes) <= target_bytes:
-        png_bytes = _save_png(image)
-        return png_bytes if len(png_bytes) < len(high_bytes) else high_bytes
+        return high_bytes
 
     low_bytes = _save_jpeg(image, _MATCH_MIN_QUALITY)
     if len(low_bytes) >= target_bytes:
-        png_bytes = _save_png(image)
-        return png_bytes if len(png_bytes) < len(low_bytes) else low_bytes
+        return low_bytes
 
     lo = _MATCH_MIN_QUALITY
     hi = _MATCH_MAX_QUALITY
@@ -157,8 +156,252 @@ def _encode_match_target(image: Image.Image, target_bytes: int) -> bytes:
         else:
             hi = mid
 
+    return best_bytes
+
+
+def _encode_match_target(image: Image.Image, target_bytes: int) -> bytes:
+    """Select the highest JPEG quality in ``[50, 88]`` fitting ``target_bytes``."""
+    best_jpeg = _encode_match_jpeg_only(image, target_bytes)
     png_bytes = _save_png(image)
-    return png_bytes if len(png_bytes) < len(best_bytes) else best_bytes
+    return png_bytes if len(png_bytes) < len(best_jpeg) else best_jpeg
+
+
+def encode_jpeg_layer(
+    rgb: RGBImage,
+    *,
+    mode: CompressionMode = "match",
+    grayscale: bool = False,
+    auto_grayscale: bool = True,
+    target_bytes: int | None = None,
+) -> tuple[bytes, bool]:
+    """Encode an MRC image layer strictly as JPEG for direct ``/DCTDecode`` update.
+
+    Args:
+        rgb: Enhanced ``(H, W, 3)`` ``uint8`` RGB layer pixels.
+        mode: Compression strategy (``match``, ``high``, ``balanced``, or ``compact``).
+        grayscale: Whether manual Grayscale Mode is enabled.
+        auto_grayscale: When ``True``, encode monochrome layers as 1-channel gray.
+        target_bytes: Optional original layer byte budget used by ``match`` mode.
+
+    Returns:
+        Tuple of ``(jpeg_bytes, is_grayscale)``.
+    """
+    is_mono = grayscale or is_monochrome_image(rgb)
+    use_gray = grayscale or (auto_grayscale and is_mono)
+
+    image = (
+        Image.fromarray(_luminance_u8(rgb), mode="L")
+        if use_gray
+        else Image.fromarray(rgb, mode="RGB")
+    )
+    try:
+        if mode == "match":
+            if target_bytes is not None and target_bytes > 0:
+                return _encode_match_jpeg_only(image, target_bytes), use_gray
+            return _save_jpeg(image, _MATCH_FALLBACK_QUALITY), use_gray
+
+        quality = _JPEG_QUALITY_BY_MODE.get(mode, _MATCH_FALLBACK_QUALITY)
+        return _save_jpeg(image, quality), use_gray
+    finally:
+        image.close()
+
+
+_JPX_SIZE_FACTOR_BY_MODE: dict[str, float] = {
+    "match": 1.00,
+    "high": 1.40,
+    "balanced": 0.85,
+    "compact": 0.60,
+}
+_JPX_DB_BY_MODE: dict[str, int] = {
+    "match": 34,
+    "high": 40,
+    "balanced": 34,
+    "compact": 30,
+}
+_JPX_MIN_TARGET_BYTES = 1536
+
+
+def has_jpeg2000_support() -> bool:
+    """Return ``True`` if Pillow was built with OpenJPEG (JPEG2000) support."""
+    return bool(features.check("jpg_2000"))
+
+
+def encode_jpx_layer(
+    rgb: RGBImage,
+    *,
+    mode: CompressionMode = "match",
+    grayscale: bool = False,
+    auto_grayscale: bool = True,
+    target_bytes: int | None = None,
+) -> tuple[bytes, bool]:
+    """Encode an MRC image layer as JPEG2000 (``/JPXDecode``) via OpenJPEG.
+
+    Args:
+        rgb: Enhanced ``(H, W, 3)`` ``uint8`` RGB layer pixels.
+        mode: Compression strategy (``match``, ``high``, ``balanced``, or ``compact``).
+        grayscale: Whether manual Grayscale Mode is enabled.
+        auto_grayscale: When ``True``, encode monochrome layers as 1-channel gray.
+        target_bytes: Optional original layer byte size used to compute target
+            OpenJPEG compression ratio.
+
+    Returns:
+        Tuple of ``(jpx_bytes, is_grayscale)``.
+    """
+    is_mono = grayscale or is_monochrome_image(rgb)
+    use_gray = grayscale or (auto_grayscale and is_mono)
+
+    height, width = rgb.shape[:2]
+    channels = 1 if use_gray else 3
+    image = (
+        Image.fromarray(_luminance_u8(rgb), mode="L")
+        if use_gray
+        else Image.fromarray(rgb, mode="RGB")
+    )
+    try:
+        with io.BytesIO() as buf:
+            if target_bytes is not None and target_bytes > 0:
+                factor = _JPX_SIZE_FACTOR_BY_MODE.get(mode, 1.0)
+                desired = max(_JPX_MIN_TARGET_BYTES, int(round(target_bytes * factor)))
+                uncomp_bytes = width * height * channels
+                rate = max(5, int(round(uncomp_bytes / float(desired))))
+                image.save(
+                    buf,
+                    format="JPEG2000",
+                    quality_mode="rates",
+                    quality_layers=[rate],
+                )
+            else:
+                db = _JPX_DB_BY_MODE.get(mode, 34)
+                image.save(
+                    buf,
+                    format="JPEG2000",
+                    quality_mode="dB",
+                    quality_layers=[db],
+                )
+            return buf.getvalue(), use_gray
+    finally:
+        image.close()
+
+
+def encode_mrc_layer(
+    rgb: RGBImage,
+    *,
+    orig_filter: str = "",
+    mode: CompressionMode = "match",
+    grayscale: bool = False,
+    auto_grayscale: bool = True,
+    target_bytes: int | None = None,
+) -> tuple[bytes, str, bool]:
+    """Encode an MRC image layer while preserving its original PDF codec where best.
+
+    - ``/JPXDecode`` layers re-encode as ``/JPXDecode`` when OpenJPEG is available.
+    - ``/FlateDecode`` layers re-encode as zlib-compressed raw bytes when smaller
+      than JPEG, otherwise ``/DCTDecode``.
+    - All other layers encode as ``/DCTDecode`` (JPEG).
+
+    Args:
+        rgb: Enhanced ``(H, W, 3)`` ``uint8`` RGB layer pixels.
+        orig_filter: Original PDF ``/Filter`` dictionary value string.
+        mode: Compression strategy (``match``, ``high``, ``balanced``, or ``compact``).
+        grayscale: Whether manual Grayscale Mode is enabled.
+        auto_grayscale: When ``True``, encode monochrome layers as 1-channel gray.
+        target_bytes: Optional original layer byte length.
+
+    Returns:
+        Tuple of ``(stream_bytes, pdf_filter_name, is_grayscale)``.
+    """
+    if "/JPXDecode" in orig_filter and has_jpeg2000_support():
+        jpx_bytes, is_gray = encode_jpx_layer(
+            rgb,
+            mode=mode,
+            grayscale=grayscale,
+            auto_grayscale=auto_grayscale,
+            target_bytes=target_bytes,
+        )
+        return jpx_bytes, "/JPXDecode", is_gray
+
+    jpeg_bytes, is_gray = encode_jpeg_layer(
+        rgb,
+        mode=mode,
+        grayscale=grayscale,
+        auto_grayscale=auto_grayscale,
+        target_bytes=target_bytes if mode == "match" else None,
+    )
+
+    if "/FlateDecode" in orig_filter:
+        raw_pixels = (
+            _luminance_u8(rgb).tobytes()
+            if is_gray
+            else np.ascontiguousarray(rgb, dtype=np.uint8).tobytes()
+        )
+        flate_bytes = zlib.compress(raw_pixels, level=6)
+        if len(flate_bytes) < len(jpeg_bytes):
+            return flate_bytes, "/FlateDecode", is_gray
+
+    return jpeg_bytes, "/DCTDecode", is_gray
+
+
+def encode_mrc_gray_layer(
+    gray: NDArray[np.uint8],
+    *,
+    orig_filter: str = "",
+    mode: CompressionMode = "match",
+    target_bytes: int | None = None,
+) -> tuple[bytes, str]:
+    """Encode a 1-channel ``uint8`` grayscale MRC layer preserving its PDF codec.
+
+    Avoids intermediate 3-channel RGB allocations on high-resolution MRC layers.
+
+    Args:
+        gray: Enhanced ``(H, W)`` ``uint8`` grayscale array.
+        orig_filter: Original PDF ``/Filter`` dictionary value string.
+        mode: Compression strategy (``match``, ``high``, ``balanced``, or ``compact``).
+        target_bytes: Optional original layer byte length.
+
+    Returns:
+        Tuple of ``(stream_bytes, pdf_filter_name)``.
+    """
+    height, width = gray.shape
+    image = Image.fromarray(gray, mode="L")
+    try:
+        if "/JPXDecode" in orig_filter and has_jpeg2000_support():
+            with io.BytesIO() as buf:
+                if target_bytes is not None and target_bytes > 0:
+                    factor = _JPX_SIZE_FACTOR_BY_MODE.get(mode, 1.0)
+                    desired = max(
+                        _JPX_MIN_TARGET_BYTES, int(round(target_bytes * factor))
+                    )
+                    rate = max(5, int(round((width * height) / float(desired))))
+                    image.save(
+                        buf,
+                        format="JPEG2000",
+                        quality_mode="rates",
+                        quality_layers=[rate],
+                    )
+                else:
+                    db = _JPX_DB_BY_MODE.get(mode, 34)
+                    image.save(
+                        buf,
+                        format="JPEG2000",
+                        quality_mode="dB",
+                        quality_layers=[db],
+                    )
+                return buf.getvalue(), "/JPXDecode"
+
+        if mode == "match" and target_bytes is not None and target_bytes > 0:
+            jpeg_bytes = _encode_match_jpeg_only(image, target_bytes)
+        else:
+            quality = _JPEG_QUALITY_BY_MODE.get(mode, _MATCH_FALLBACK_QUALITY)
+            jpeg_bytes = _save_jpeg(image, quality)
+    finally:
+        image.close()
+
+    if "/FlateDecode" in orig_filter:
+        flate_bytes = zlib.compress(np.ascontiguousarray(gray).tobytes(), level=6)
+        if len(flate_bytes) < len(jpeg_bytes):
+            return flate_bytes, "/FlateDecode"
+
+    return jpeg_bytes, "/DCTDecode"
 
 
 def encode_page_image(

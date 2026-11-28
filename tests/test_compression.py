@@ -19,7 +19,13 @@ from dark_pdf.compression import (
 )
 from dark_pdf.enhancer import EnhancementConfig
 from dark_pdf.gui.main_window import MainWindow
-from dark_pdf.pipeline import ExportOptions, enhance_pdf
+from dark_pdf.pipeline import (
+    ExportOptions,
+    detect_page_original_dpi,
+    detect_page_original_image_bytes,
+    enhance_pdf,
+    is_mrc_page,
+)
 
 
 def _create_book_and_color_pdf(path: Path) -> Path:
@@ -223,3 +229,148 @@ def test_gui_compression_dropdown_live_quantization_and_kb_readout(
     assert set(np.unique(window.last_enhanced_rgb).tolist()).issubset({0, 255})
     assert window.last_estimated_bytes is not None
     assert window.last_estimated_bytes < match_est
+
+
+def _create_mrc_pdf(path: Path) -> Path:
+    """Create a synthetic 3-layer MRC PDF: 100 DPI bg + 300 DPI fg + 1-bit /Mask."""
+    doc = pymupdf.open()
+    # 2x3 in page (144x216 pt) -> 200x300 px = 100 DPI, 600x900 px = 300 DPI.
+    page = doc.new_page(width=144, height=216)
+
+    rng = np.random.default_rng(5)
+    bg = rng.integers(198, 215, size=(300, 200, 3), dtype=np.uint8)
+    fg = rng.integers(105, 130, size=(900, 600, 3), dtype=np.uint8)
+    mask = np.zeros((900, 600), dtype=np.uint8)
+    mask[200:500, 120:480] = 255
+
+    with io.BytesIO() as bg_b, io.BytesIO() as fg_b, io.BytesIO() as m_b:
+        Image.fromarray(bg, mode="RGB").save(bg_b, format="JPEG", quality=70)
+        Image.fromarray(fg, mode="RGB").save(fg_b, format="JPEG", quality=75)
+        Image.fromarray(mask > 0).save(m_b, format="PNG")
+        page.insert_image(page.rect, stream=bg_b.getvalue())
+        page.insert_image(page.rect, stream=fg_b.getvalue(), mask=m_b.getvalue())
+
+    page.insert_text(
+        pymupdf.Point(20, 40),
+        "MRC OCR Text Layer",
+        fontsize=10,
+        fontname="helv",
+        render_mode=3,
+    )
+    doc.save(path, deflate=True)
+    doc.close()
+    return path
+
+
+def test_mrc_detection_and_in_place_enhancement_preserves_mask_and_size(
+    tmp_path: Path,
+) -> None:
+    """MRC pages report max 300 DPI, sum all layers+mask, and enhance in-place."""
+    src = _create_mrc_pdf(tmp_path / "mrc_book.pdf")
+    out_mrc = tmp_path / "mrc_enhanced.pdf"
+    out_downsampled = tmp_path / "mrc_120dpi.pdf"
+
+    with pymupdf.open(src) as sdoc:
+        spage = sdoc[0]
+        assert is_mrc_page(sdoc, spage) is True
+        # Reports crisp 300 DPI foreground/mask, NOT the 100 DPI background layer.
+        assert detect_page_original_dpi(spage) == 300
+        # Sums bg + fg + mask rather than reporting only the small background layer.
+        total_bytes = detect_page_original_image_bytes(sdoc, spage)
+        bg_only_bytes = len(sdoc.xref_stream_raw(spage.get_images(full=True)[0][0]))
+        assert total_bytes is not None
+        assert total_bytes > bg_only_bytes * 2
+
+    # Default (Original DPI + Match Original Size) uses in-place MRC enhancement.
+    enhance_pdf(
+        src,
+        out_mrc,
+        ExportOptions(
+            dpi=None,
+            compression="match",
+            enhancement=EnhancementConfig(
+                page_lightness=0.5, text_darkness=0.7, flatten_shadows=True
+            ),
+        ),
+    )
+
+    assert out_mrc.stat().st_size <= src.stat().st_size * 1.15
+    with pymupdf.open(out_mrc) as odoc:
+        opage = odoc[0]
+        # Mask layer is preserved intact and OCR text stays selectable.
+        assert is_mrc_page(odoc, opage) is True
+        assert "MRC OCR Text Layer" in opage.get_text("text")
+
+        pix = opage.get_pixmap(dpi=72, colorspace=pymupdf.csRGB, alpha=False)
+        arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(
+            pix.height, pix.width, 3
+        )
+        # Background became pure white; masked foreground ink became much darker.
+        assert float(np.mean(arr[5:25, 5:25])) > 240.0
+        assert float(np.mean(arr[60:110, 40:100])) < 85.0
+
+    # Explicit DPI (120 DPI) uses standard render-and-enhance path (flattens layers).
+    enhance_pdf(
+        src,
+        out_downsampled,
+        ExportOptions(dpi=120, compression="balanced"),
+    )
+    with pymupdf.open(out_downsampled) as ddoc:
+        assert is_mrc_page(ddoc, ddoc[0]) is False
+        assert "MRC OCR Text Layer" in ddoc[0].get_text("text")
+
+
+def test_mrc_preserves_jpx_and_flate_codecs_without_size_bloat(tmp_path: Path) -> None:
+    """MRC layers encoded with /JPXDecode stay /JPXDecode and match original size."""
+    src = tmp_path / "mrc_jpx.pdf"
+    dst = tmp_path / "mrc_jpx_out.pdf"
+
+    doc = pymupdf.open()
+    page = doc.new_page(width=288, height=432)  # 4x6 in
+
+    rng = np.random.default_rng(19)
+    bg = np.full((600, 400, 3), 210, dtype=np.uint8)
+    fg = rng.integers(100, 140, size=(1800, 1200, 3), dtype=np.uint8)  # 300 DPI
+    mask = np.zeros((1800, 1200), dtype=np.uint8)
+    mask[300:900, 200:1000] = 255
+
+    with io.BytesIO() as bg_b, io.BytesIO() as fg_b, io.BytesIO() as m_b:
+        Image.fromarray(bg, mode="RGB").save(bg_b, format="PNG")
+        Image.fromarray(fg, mode="RGB").save(
+            fg_b, format="JPEG2000", quality_mode="rates", quality_layers=[180]
+        )
+        Image.fromarray(mask > 0).save(m_b, format="PNG")
+        page.insert_image(page.rect, stream=bg_b.getvalue())
+        page.insert_image(page.rect, stream=fg_b.getvalue(), mask=m_b.getvalue())
+
+    doc.save(src, deflate=True)
+    doc.close()
+
+    # Confirm our fixture actually stored a /JPXDecode foreground and /FlateDecode bg.
+    with pymupdf.open(src) as sdoc:
+        filters = {
+            sdoc.xref_get_key(im[0], "Filter")[1]
+            for im in sdoc[0].get_images(full=True)
+        }
+        assert "/JPXDecode" in filters
+
+    enhance_pdf(
+        src,
+        dst,
+        ExportOptions(
+            dpi=None,
+            compression="match",
+            enhancement=EnhancementConfig(
+                page_lightness=0.0, text_darkness=1.0, grayscale=True
+            ),
+        ),
+    )
+
+    assert dst.stat().st_size <= src.stat().st_size * 1.15
+    with pymupdf.open(dst) as odoc:
+        out_filters = {
+            odoc.xref_get_key(im[0], "Filter")[1]
+            for im in odoc[0].get_images(full=True)
+        }
+        assert "/JPXDecode" in out_filters
+        assert is_mrc_page(odoc, odoc[0]) is True

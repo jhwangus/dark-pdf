@@ -39,6 +39,8 @@ class PreviewEnhancementWorker(QRunnable):
         compression: CompressionMode = "match",
         auto_grayscale: bool = True,
         original_page_bytes: int | None = None,
+        mrc_in_place: bool = False,
+        mrc_mask_bytes: int = 0,
     ) -> None:
         super().__init__()
         self.setAutoDelete(False)
@@ -51,6 +53,8 @@ class PreviewEnhancementWorker(QRunnable):
         self._compression: CompressionMode = compression
         self._auto_grayscale = auto_grayscale
         self._original_page_bytes = original_page_bytes
+        self._mrc_in_place = mrc_in_place
+        self._mrc_mask_bytes = max(0, mrc_mask_bytes)
 
     def run(self) -> None:
         """Enhance, quantize for preview, estimate exported bytes, and emit signals."""
@@ -96,15 +100,27 @@ class PreviewEnhancementWorker(QRunnable):
                     grayscale=self._config.grayscale,
                 )
 
-            estimated_bytes, is_approx = estimate_export_page_bytes(
-                enhanced_native,
-                preview_dpi=eff_preview_dpi,
-                target_export_dpi=self._target_export_dpi,
-                mode=self._compression,
-                grayscale=self._config.grayscale,
-                auto_grayscale=self._auto_grayscale,
-                original_page_bytes=self._original_page_bytes,
-            )
+            if self._mrc_in_place and self._original_page_bytes is not None:
+                non_mask = max(0, self._original_page_bytes - self._mrc_mask_bytes)
+                factor_by_mode: dict[str, float] = {
+                    "match": 0.90,
+                    "high": 1.10,
+                    "balanced": 0.85,
+                    "compact": 0.70,
+                }
+                factor = factor_by_mode.get(self._compression, 0.90)
+                estimated_bytes = self._mrc_mask_bytes + int(round(non_mask * factor))
+                is_approx = True
+            else:
+                estimated_bytes, is_approx = estimate_export_page_bytes(
+                    enhanced_native,
+                    preview_dpi=eff_preview_dpi,
+                    target_export_dpi=self._target_export_dpi,
+                    mode=self._compression,
+                    grayscale=self._config.grayscale,
+                    auto_grayscale=self._auto_grayscale,
+                    original_page_bytes=self._original_page_bytes,
+                )
         except Exception as exc:  # noqa: BLE001
             self.signals.failed.emit(self._request_id, str(exc))
             return
