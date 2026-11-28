@@ -8,7 +8,7 @@ import io
 import math
 import os
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -19,7 +19,12 @@ from numpy.typing import NDArray
 from PIL import Image
 
 from dark_pdf.compression import encode_page_image, is_monochrome_image
-from dark_pdf.enhancer import RGBImage
+from dark_pdf.enhancer import (
+    EnhancementConfig,
+    RGBImage,
+    enhance_gray_image,
+    enhance_page_image,
+)
 from dark_pdf.mrc import (
     EncodedMask,
     EncodedMrcPage,
@@ -142,7 +147,10 @@ class CompressionOptions:
             Excluded pages remain untouched in the output PDF.
         never_inflate: When ``True``, keep any original page untouched if its
             compressed representation would be larger (except when ``grayscale``
-            explicitly converts a color page).
+            explicitly converts a color page or ``enhancement`` is active).
+        enhancement: Optional :class:`EnhancementConfig` to whiten backgrounds,
+            flatten shadows, and darken text prior to MRC / resolution encoding.
+            ``None`` performs pure compression without altering visual tone.
     """
 
     strategy: CompressionStrategy = "mrc"
@@ -156,6 +164,7 @@ class CompressionOptions:
     universal_jpeg: bool = False
     page_range: str | None = None
     never_inflate: bool = True
+    enhancement: EnhancementConfig | None = None
 
     def __post_init__(self) -> None:
         """Validate compression option values."""
@@ -367,6 +376,25 @@ def _unrotate_rgb(rgb: RGBImage, rotation: int) -> RGBImage:
     return np.ascontiguousarray(np.rot90(rgb, k=norm // 90))
 
 
+def _effective_grayscale(options: CompressionOptions) -> bool:
+    """Return ``True`` if grayscale is requested on options or enhancement."""
+    return options.grayscale or (
+        options.enhancement is not None and options.enhancement.grayscale
+    )
+
+
+def _effective_enhancement(options: CompressionOptions) -> EnhancementConfig | None:
+    """Return an active ``EnhancementConfig`` synced with grayscale, or ``None``."""
+    enh = options.enhancement
+    if enh is None:
+        return None
+    shadows_active = enh.flatten_shadows and enh.shadow_strength > 0.0
+    if enh.page_lightness == 0.0 and enh.text_darkness == 0.0 and not shadows_active:
+        return None
+    eff_gray = _effective_grayscale(options)
+    return replace(enh, grayscale=eff_gray) if enh.grayscale != eff_gray else enh
+
+
 def _encode_resolution_payload(
     rgb: RGBImage,
     options: CompressionOptions,
@@ -379,7 +407,8 @@ def _encode_resolution_payload(
     """
     spec = RESOLUTION_PRESETS[options.preset]
     codec = options.resolution_codec
-    is_mono = options.grayscale or is_monochrome_image(rgb)
+    eff_gray = _effective_grayscale(options)
+    is_mono = eff_gray or is_monochrome_image(rgb)
 
     if codec == "bw1" and is_mono:
         gray = np.asarray(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), dtype=np.uint8)
@@ -394,7 +423,7 @@ def _encode_resolution_payload(
         png_bytes = encode_page_image(
             rgb,
             mode="gray4",
-            grayscale=options.grayscale,
+            grayscale=eff_gray,
             auto_grayscale=True,
         )
         return png_bytes, "image_stream", len(png_bytes)
@@ -404,7 +433,7 @@ def _encode_resolution_payload(
         rgb,
         jpeg_quality=spec.jpeg_quality,
         jpx_db=spec.jpx_db,
-        grayscale=options.grayscale,
+        grayscale=eff_gray,
         universal_jpeg=universal_jpeg,
     )
     return layer, "raster_xobj", len(layer.data)
@@ -480,15 +509,37 @@ def _write_resolution_page_to_pdf(
 
 
 def _flat_mrc_worker(
-    args: tuple[RGBImage, int, int, int, int, int, bool, bool],
+    args: tuple[
+        RGBImage,
+        int,
+        int,
+        int,
+        int,
+        int,
+        bool,
+        bool,
+        EnhancementConfig | None,
+    ],
 ) -> tuple[EncodedMrcPage, bool]:
-    """Segment and encode a flat scanned page in a worker process.
+    """Optionally enhance, segment, and encode a flat scanned page in a worker.
 
     Returns ``(encoded_mrc_page, source_had_color)``.
     """
-    rgb, rotation, mask_dpi, layer_dpi, jpeg_q, jpx_db, grayscale, universal_jpeg = args
+    (
+        rgb,
+        rotation,
+        mask_dpi,
+        layer_dpi,
+        jpeg_q,
+        jpx_db,
+        grayscale,
+        universal_jpeg,
+        enhancement,
+    ) = args
     source_had_color = not is_monochrome_image(rgb)
     unrot = _unrotate_rgb(rgb, rotation)
+    if enhancement is not None:
+        unrot = enhance_page_image(unrot, enhancement)
     seg = segment_page_mrc(
         unrot,
         mask_dpi=mask_dpi,
@@ -508,18 +559,31 @@ def _flat_mrc_worker(
 def _flat_resolution_worker(
     args: tuple[RGBImage, int, CompressionOptions],
 ) -> tuple[EncodedRasterLayer | EncodedMask | bytes, str, int, bool]:
-    """Encode a rendered page for Resolution mode in a worker process."""
+    """Optionally enhance and encode a rendered page for Resolution mode."""
     rgb, rotation, options = args
     source_had_color = not is_monochrome_image(rgb)
     unrot = _unrotate_rgb(rgb, rotation)
+    eff_enh = _effective_enhancement(options)
+    if eff_enh is not None:
+        unrot = enhance_page_image(unrot, eff_enh)
     payload, kind, byte_len = _encode_resolution_payload(unrot, options)
     return payload, kind, byte_len, source_had_color
 
 
 def _recompress_layer_worker(
-    args: tuple[bytes, str, int | None, int | None, int, int, bool, bool],
+    args: tuple[
+        bytes,
+        str,
+        int | None,
+        int | None,
+        int,
+        int,
+        bool,
+        bool,
+        EnhancementConfig | None,
+    ],
 ) -> tuple[bytes, str, bool, int, int, bool] | None:
-    """Decode, optionally downsample, and re-encode a JPX/JPEG PDF stream.
+    """Decode, optionally enhance/downsample, and re-encode a JPX/JPEG PDF stream.
 
     Returns ``(data, pdf_filter, is_gray, width, height, source_had_color)`` or
     ``None`` when Pillow cannot decode the raw stream directly.
@@ -533,6 +597,7 @@ def _recompress_layer_worker(
         jpx_db,
         grayscale,
         universal_jpeg,
+        layer_enh,
     ) = args
     if "/JPXDecode" not in orig_filter and "/DCTDecode" not in orig_filter:
         return None
@@ -540,7 +605,43 @@ def _recompress_layer_worker(
         with Image.open(io.BytesIO(raw_bytes)) as img:
             if img.mode == "CMYK":
                 return None
-            rgb: RGBImage = np.asarray(img.convert("RGB"), dtype=np.uint8)
+            shadows_active = (
+                layer_enh is not None
+                and layer_enh.flatten_shadows
+                and layer_enh.shadow_strength > 0.0
+            )
+            if grayscale and layer_enh is not None and not shadows_active:
+                source_had_color = img.mode not in ("L", "1")
+                gray = np.asarray(img.convert("L"), dtype=np.uint8)
+                if (
+                    target_w is not None
+                    and target_h is not None
+                    and (target_w < gray.shape[1] or target_h < gray.shape[0])
+                ):
+                    gray = np.asarray(
+                        cv2.resize(
+                            gray, (target_w, target_h), interpolation=cv2.INTER_AREA
+                        ),
+                        dtype=np.uint8,
+                    )
+                enhanced_gray = enhance_gray_image(gray, layer_enh)
+                rgb: RGBImage = np.repeat(enhanced_gray[:, :, np.newaxis], 3, axis=2)
+                encoded = encode_layer_smallest(
+                    rgb,
+                    jpeg_quality=jpeg_q,
+                    jpx_db=jpx_db,
+                    grayscale=True,
+                    universal_jpeg=universal_jpeg,
+                )
+                return (
+                    encoded.data,
+                    encoded.pdf_filter,
+                    encoded.is_grayscale,
+                    encoded.width,
+                    encoded.height,
+                    source_had_color,
+                )
+            rgb = np.asarray(img.convert("RGB"), dtype=np.uint8)
     except Exception:  # noqa: BLE001
         return None
 
@@ -555,6 +656,8 @@ def _recompress_layer_worker(
             cv2.resize(rgb, (target_w, target_h), interpolation=cv2.INTER_AREA),
             dtype=np.uint8,
         )
+    if layer_enh is not None:
+        rgb = enhance_page_image(rgb, layer_enh)
     encoded = encode_layer_smallest(
         rgb,
         jpeg_quality=jpeg_q,
@@ -627,11 +730,13 @@ def _recompress_xref_in_process(
     jpeg_q: int,
     jpx_db: int,
     options: CompressionOptions,
+    layer_enh: EnhancementConfig | None = None,
 ) -> bool:
     """Re-encode a single PDF image xref in-place; return ``True`` if updated."""
     orig_raw = doc.xref_stream_raw(xref)
     orig_len = len(orig_raw) if orig_raw else 0
     orig_filter = doc.xref_get_key(xref, "Filter")[1]
+    eff_gray = _effective_grayscale(options)
 
     tw = target_dims[0] if target_dims is not None else None
     th = target_dims[1] if target_dims is not None else None
@@ -645,16 +750,17 @@ def _recompress_xref_in_process(
                 th,
                 jpeg_q,
                 jpx_db,
-                options.grayscale,
+                eff_gray,
                 options.universal_jpeg,
+                layer_enh,
             )
         )
         if fast is not None:
             data, pdf_filter, is_gray, width, height, had_color = fast
-            force_gray = options.grayscale and had_color
+            force_update = (layer_enh is not None) or (eff_gray and had_color)
             if (
                 not options.never_inflate
-                or force_gray
+                or force_update
                 or orig_len == 0
                 or len(data) < orig_len
             ):
@@ -681,17 +787,19 @@ def _recompress_xref_in_process(
             cv2.resize(rgb, (tw, th), interpolation=cv2.INTER_AREA),
             dtype=np.uint8,
         )
+    if layer_enh is not None:
+        rgb = enhance_page_image(rgb, layer_enh)
     encoded = encode_layer_smallest(
         rgb,
         jpeg_quality=jpeg_q,
         jpx_db=jpx_db,
-        grayscale=options.grayscale,
+        grayscale=eff_gray,
         universal_jpeg=options.universal_jpeg,
     )
-    force_gray = options.grayscale and had_color
+    force_update = (layer_enh is not None) or (eff_gray and had_color)
     if (
         not options.never_inflate
-        or force_gray
+        or force_update
         or orig_len == 0
         or len(encoded.data) < orig_len
     ):
@@ -714,7 +822,7 @@ def _collect_recompress_layer_jobs(
     *,
     max_dpi: int,
     processed_xrefs: set[int],
-) -> list[tuple[int, bytes, str, int, tuple[int, int] | None]]:
+) -> list[tuple[int, int, bytes, str, int, tuple[int, int] | None]]:
     """Collect unique non-mask image xrefs on ``page`` eligible for recompression."""
     entries = page.get_images(full=True)
     mask_xrefs = {int(entry[1]) for entry in entries if int(entry[1]) > 0}
@@ -728,9 +836,10 @@ def _collect_recompress_layer_jobs(
         if ix > 0 and ix not in info_by_xref:
             info_by_xref[ix] = info
 
-    jobs: list[tuple[int, bytes, str, int, tuple[int, int] | None]] = []
+    jobs: list[tuple[int, int, bytes, str, int, tuple[int, int] | None]] = []
     for entry in entries:
         xref = int(entry[0])
+        smask = int(entry[1])
         width = int(entry[2])
         height = int(entry[3])
         bpc = int(entry[4])
@@ -743,7 +852,9 @@ def _collect_recompress_layer_jobs(
             or xref in processed_xrefs
         ):
             continue
-        # Never modify xrefs that are themselves referenced as /Mask.
+        # Detect explicit /Mask xrefs in addition to /SMask so foreground layers
+        # skip shadow flattening just like ADR-0001.
+        has_mask = smask > 0 or doc.xref_get_key(xref, "Mask")[0] == "xref"
         processed_xrefs.add(xref)
         orig_raw = doc.xref_stream_raw(xref) or b""
         orig_filter = doc.xref_get_key(xref, "Filter")[1]
@@ -753,7 +864,16 @@ def _collect_recompress_layer_jobs(
             if info_entry is not None
             else None
         )
-        jobs.append((xref, orig_raw, orig_filter, len(orig_raw), target_dims))
+        jobs.append(
+            (
+                xref,
+                1 if has_mask else 0,
+                orig_raw,
+                orig_filter,
+                len(orig_raw),
+                target_dims,
+            )
+        )
     return jobs
 
 
@@ -771,7 +891,7 @@ def _optimize_vector_page_in_place(
         max_dpi=max_dpi,
         processed_xrefs=processed_xrefs,
     )
-    for xref, _raw, _flt, _orig_len, target_dims in jobs:
+    for xref, _has_mask, _raw, _flt, _orig_len, target_dims in jobs:
         _recompress_xref_in_process(
             out_doc,
             xref,
@@ -779,6 +899,7 @@ def _optimize_vector_page_in_place(
             jpeg_q=jpeg_q,
             jpx_db=jpx_db,
             options=options,
+            layer_enh=None,
         )
 
 
@@ -789,10 +910,12 @@ def _should_keep_compressed(
     options: CompressionOptions,
     source_had_color: bool,
 ) -> bool:
-    """Apply the never-inflate size guard with explicit-grayscale exception."""
+    """Apply the never-inflate guard with enhancement and grayscale exceptions."""
     if not options.never_inflate:
         return True
-    if options.grayscale and source_had_color:
+    if _effective_enhancement(options) is not None:
+        return True
+    if _effective_grayscale(options) and source_had_color:
         return True
     if original_bytes is None or original_bytes <= 0:
         return True
@@ -883,6 +1006,8 @@ def compress_pdf(
         )
 
         mrc_spec = MRC_PRESETS[opts.preset]
+        eff_enh = _effective_enhancement(opts)
+        eff_gray = _effective_grayscale(opts)
 
         # Pending parallel tasks (each entry tagged by task kind so ordering is exact).
         pending: list[tuple[int, str, Any]] = []
@@ -950,14 +1075,16 @@ def compress_pdf(
                 elif item_kind == "existing_mrc":
                     layer_futs = payload
                     any_updated = False
-                    for xref, orig_len, target_dims, fut in layer_futs:
+                    for xref, orig_len, target_dims, layer_enh, fut in layer_futs:
                         result = fut.result()
                         if result is not None:
                             data, flt, is_gray, w, h, had_color = result
-                            force_gray = opts.grayscale and had_color
+                            force_update = (layer_enh is not None) or (
+                                eff_gray and had_color
+                            )
                             if (
                                 not opts.never_inflate
-                                or force_gray
+                                or force_update
                                 or orig_len == 0
                                 or len(data) < orig_len
                             ):
@@ -979,6 +1106,7 @@ def compress_pdf(
                                 jpeg_q=mrc_spec.jpeg_quality,
                                 jpx_db=mrc_spec.jpx_db,
                                 options=opts,
+                                layer_enh=layer_enh,
                             ):
                                 any_updated = True
                     if any_updated:
@@ -1041,9 +1169,14 @@ def compress_pdf(
                                 processed_xrefs=processed_xrefs,
                             )
                             layer_futs = []
-                            for xref, raw, flt, orig_len, tdims in jobs:
+                            for xref, has_mask, raw, flt, orig_len, tdims in jobs:
                                 tw = tdims[0] if tdims is not None else None
                                 th = tdims[1] if tdims is not None else None
+                                layer_enh = (
+                                    replace(eff_enh, flatten_shadows=False)
+                                    if (eff_enh is not None and has_mask > 0)
+                                    else eff_enh
+                                )
                                 layer_fut = executor.submit(
                                     _recompress_layer_worker,
                                     (
@@ -1053,11 +1186,14 @@ def compress_pdf(
                                         th,
                                         mrc_spec.jpeg_quality,
                                         mrc_spec.jpx_db,
-                                        opts.grayscale,
+                                        eff_gray,
                                         opts.universal_jpeg,
+                                        layer_enh,
                                     ),
                                 )
-                                layer_futs.append((xref, orig_len, tdims, layer_fut))
+                                layer_futs.append(
+                                    (xref, orig_len, tdims, layer_enh, layer_fut)
+                                )
                             pending.append((page_idx, "existing_mrc", layer_futs))
                             if len(pending) >= chunk_limit:
                                 _flush_pending(out_doc)
@@ -1072,7 +1208,12 @@ def compress_pdf(
                                 processed_xrefs=processed_xrefs,
                             )
                             updated = False
-                            for xref, _raw, _flt, _olen, tdims in jobs:
+                            for xref, has_mask, _raw, _flt, _olen, tdims in jobs:
+                                layer_enh = (
+                                    replace(eff_enh, flatten_shadows=False)
+                                    if (eff_enh is not None and has_mask > 0)
+                                    else eff_enh
+                                )
                                 if _recompress_xref_in_process(
                                     out_doc,
                                     xref,
@@ -1080,6 +1221,7 @@ def compress_pdf(
                                     jpeg_q=mrc_spec.jpeg_quality,
                                     jpx_db=mrc_spec.jpx_db,
                                     options=opts,
+                                    layer_enh=layer_enh,
                                 ):
                                     updated = True
                             if updated:
@@ -1105,8 +1247,9 @@ def compress_pdf(
                             layer_dpi,
                             mrc_spec.jpeg_quality,
                             mrc_spec.jpx_db,
-                            opts.grayscale,
+                            eff_gray,
                             opts.universal_jpeg,
+                            eff_enh,
                         )
                         if executor is not None:
                             mrc_fut = executor.submit(_flat_mrc_worker, worker_args)
@@ -1310,6 +1453,8 @@ def preview_compress_page(
         mask_for_overlay: NDArray[np.bool_] | None = None
         detail_label = ""
         compressed_bytes = 0
+        eff_enh = _effective_enhancement(options)
+        eff_gray = _effective_grayscale(options)
 
         with pymupdf.open() as tmp_doc:
             if page_kind == "vector":
@@ -1331,7 +1476,12 @@ def preview_compress_page(
                     tmp_doc, tmp_doc[0], max_dpi=layer_dpi, processed_xrefs=set()
                 )
                 updated = False
-                for xref, _raw, _flt, _olen, tdims in jobs:
+                for xref, has_mask, _raw, _flt, _olen, tdims in jobs:
+                    layer_enh = (
+                        replace(eff_enh, flatten_shadows=False)
+                        if (eff_enh is not None and has_mask > 0)
+                        else eff_enh
+                    )
                     if _recompress_xref_in_process(
                         tmp_doc,
                         xref,
@@ -1339,6 +1489,7 @@ def preview_compress_page(
                         jpeg_q=spec.jpeg_quality,
                         jpx_db=spec.jpx_db,
                         options=options,
+                        layer_enh=layer_enh,
                     ):
                         updated = True
                 compressed_bytes = (
@@ -1355,17 +1506,19 @@ def preview_compress_page(
                 rgb = render_page_rgb(src_page, mask_dpi)
                 had_color = not is_monochrome_image(rgb)
                 unrot = _unrotate_rgb(rgb, rotation)
+                if eff_enh is not None:
+                    unrot = enhance_page_image(unrot, eff_enh)
                 seg = segment_page_mrc(
                     unrot,
                     mask_dpi=mask_dpi,
                     layer_dpi=layer_dpi,
-                    grayscale=options.grayscale,
+                    grayscale=eff_gray,
                 )
                 encoded = encode_mrc_page_layers(
                     seg,
                     jpeg_quality=spec.jpeg_quality,
                     jpx_db=spec.jpx_db,
-                    grayscale=options.grayscale,
+                    grayscale=eff_gray,
                     universal_jpeg=options.universal_jpeg,
                 )
                 if _should_keep_compressed(
@@ -1408,6 +1561,8 @@ def preview_compress_page(
                 rgb = render_page_rgb(src_page, target_dpi)
                 had_color = not is_monochrome_image(rgb)
                 unrot = _unrotate_rgb(rgb, rotation)
+                if eff_enh is not None:
+                    unrot = enhance_page_image(unrot, eff_enh)
                 res_payload, res_kind, byte_len = _encode_resolution_payload(
                     unrot, options
                 )

@@ -288,6 +288,39 @@ def build_compress_parser() -> argparse.ArgumentParser:
         help="Convert compressed output to grayscale (default: preserve color).",
     )
     parser.add_argument(
+        "--enhance-preset",
+        choices=tuple(PRESETS.keys()),
+        default=None,
+        help=(
+            "Optional background cleanup & text darkening preset to apply "
+            "before compression."
+        ),
+    )
+    parser.add_argument(
+        "--lightness",
+        type=float,
+        default=None,
+        help="Optional page background lightness strength in [0.0, 1.0].",
+    )
+    parser.add_argument(
+        "--darkness",
+        type=float,
+        default=None,
+        help="Optional text darkness strength in [0.0, 1.0].",
+    )
+    parser.add_argument(
+        "--flatten-shadows",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Optional local uneven-lighting / shadow flattening before compression.",
+    )
+    parser.add_argument(
+        "--shadow-strength",
+        type=float,
+        default=None,
+        help="Optional shadow-flattening strength in [0.0, 1.0].",
+    )
+    parser.add_argument(
         "--universal-jpeg",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -313,6 +346,55 @@ def build_compress_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _resolve_compress_enhancement(
+    args: argparse.Namespace,
+) -> EnhancementConfig | None:
+    """Build an optional ``EnhancementConfig`` for ``dark-pdf compress``."""
+    has_any = any(
+        val is not None
+        for val in (
+            args.enhance_preset,
+            args.lightness,
+            args.darkness,
+            args.flatten_shadows,
+            args.shadow_strength,
+        )
+    )
+    if not has_any:
+        return None
+    base = (
+        get_preset(args.enhance_preset)
+        if args.enhance_preset is not None
+        else EnhancementConfig(
+            page_lightness=0.0,
+            text_darkness=0.0,
+            flatten_shadows=False,
+            shadow_strength=0.60,
+            grayscale=False,
+        )
+    )
+    return replace(
+        base,
+        page_lightness=(
+            args.lightness if args.lightness is not None else base.page_lightness
+        ),
+        text_darkness=(
+            args.darkness if args.darkness is not None else base.text_darkness
+        ),
+        flatten_shadows=(
+            args.flatten_shadows
+            if args.flatten_shadows is not None
+            else base.flatten_shadows
+        ),
+        shadow_strength=(
+            args.shadow_strength
+            if args.shadow_strength is not None
+            else base.shadow_strength
+        ),
+        grayscale=bool(args.grayscale),
+    )
+
+
 def _run_compress_cli(argv: Sequence[str]) -> int:
     """Execute the ``dark-pdf compress`` subcommand."""
     parser = build_compress_parser()
@@ -335,6 +417,7 @@ def _run_compress_cli(argv: Sequence[str]) -> int:
         strategy: CompressionStrategy = args.strategy
         preset: CompressionPreset = args.preset
         codec: ResolutionCodec = args.codec
+        enhancement = _resolve_compress_enhancement(args)
         options = CompressionOptions(
             strategy=strategy,
             preset=preset,
@@ -346,6 +429,7 @@ def _run_compress_cli(argv: Sequence[str]) -> int:
             grayscale=bool(args.grayscale),
             universal_jpeg=bool(args.universal_jpeg),
             page_range=args.page_range,
+            enhancement=enhancement,
         )
         stats = compress_pdf(
             input_path,

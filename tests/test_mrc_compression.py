@@ -18,6 +18,7 @@ from dark_pdf.compressor import (
     compress_pdf,
     preview_compress_page,
 )
+from dark_pdf.enhancer import EnhancementConfig
 from dark_pdf.pipeline import is_mrc_page
 
 
@@ -502,3 +503,132 @@ def test_cli_compress_subcommand_and_enhance_backwards_compat(
     # Legacy enhance CLI remains 100% backwards-compatible.
     assert main([str(src), "-o", str(legacy_enh), "--dpi", "120"]) == 0
     assert legacy_enh.is_file()
+
+
+def test_compress_with_background_cleanup_and_text_darkening_flat_and_existing_mrc(
+    tmp_path: Path,
+) -> None:
+    """Cleanup in Compress whitens dull paper, darkens faint ink, and shrinks."""
+    # 1. Flat dull gray scan with faint gray text + OCR layer.
+    src_flat = tmp_path / "dull_scan.pdf"
+    doc = pymupdf.open()
+    h, w = 1200, 900
+    paper = np.full((h, w, 3), [188, 185, 178], dtype=np.uint8)
+    for y in range(120, 1060, 75):
+        cv2.putText(
+            paper,
+            f"Faint Gray Text Line {y} ABCDEFG",
+            (60, y),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.9,
+            (110, 110, 110),
+            2,
+            cv2.LINE_AA,
+        )
+    with io.BytesIO() as buf:
+        Image.fromarray(paper, mode="RGB").save(buf, format="JPEG", quality=92)
+        p = doc.new_page(width=216, height=288)
+        p.insert_image(p.rect, stream=buf.getvalue())
+    p.insert_text(
+        pymupdf.Point(20, 30),
+        "Cleanup MRC OCR Text",
+        fontsize=9,
+        fontname="helv",
+        render_mode=3,
+    )
+    doc.save(src_flat)
+    doc.close()
+
+    enh_cfg = EnhancementConfig(
+        page_lightness=0.65,
+        text_darkness=0.75,
+        flatten_shadows=True,
+        shadow_strength=0.60,
+    )
+    dst_mrc = tmp_path / "dull_scan_mrc_clean.pdf"
+    stats_mrc = compress_pdf(
+        src_flat,
+        dst_mrc,
+        CompressionOptions(strategy="mrc", preset="balanced", enhancement=enh_cfg),
+    )
+    assert stats_mrc.mrc_pages == 1
+    assert stats_mrc.output_bytes < stats_mrc.input_bytes * 0.5
+
+    with pymupdf.open(dst_mrc) as odoc:
+        opage = odoc[0]
+        assert "Cleanup MRC OCR Text" in opage.get_text("text")
+        pix = opage.get_pixmap(dpi=300, colorspace=pymupdf.csRGB, alpha=False)
+        ren = np.frombuffer(pix.samples, dtype=np.uint8).reshape(
+            pix.height, pix.width, 3
+        )
+        # Paper background whitened from ~185 to >230; faint 110 ink darkened to <80.
+        assert float(np.mean(ren[10:80, 10:250])) > 230.0
+        assert int(np.min(ren[100:900, 40:800])) < 80
+
+    # 2. Existing MRC PDF with dull background + faint foreground ink.
+    src_mrc = _create_existing_mrc_pdf(tmp_path / "existing_mrc_dull.pdf")
+    with pymupdf.open(src_mrc) as sdoc:
+        orig_mask_streams = {
+            sdoc.xref_stream_raw(im[1])
+            for im in sdoc[0].get_images(full=True)
+            if im[1] > 0
+        }
+
+    dst_mrc_enh = tmp_path / "existing_mrc_clean.pdf"
+    stats_ex = compress_pdf(
+        src_mrc,
+        dst_mrc_enh,
+        CompressionOptions(
+            strategy="mrc",
+            preset="balanced",
+            grayscale=True,
+            enhancement=enh_cfg,
+        ),
+    )
+    assert stats_ex.mrc_recompressed_pages == 1
+    assert stats_ex.output_bytes < stats_ex.input_bytes * 0.5
+    with pymupdf.open(dst_mrc_enh) as edoc:
+        epage = edoc[0]
+        assert "Existing MRC OCR Stream" in epage.get_text("text")
+        new_mask_streams = {
+            edoc.xref_stream_raw(im[1])
+            for im in epage.get_images(full=True)
+            if im[1] > 0
+        }
+        assert new_mask_streams == orig_mask_streams
+        epix = epage.get_pixmap(dpi=72, colorspace=pymupdf.csRGB, alpha=False)
+        eren = np.frombuffer(epix.samples, dtype=np.uint8).reshape(
+            epix.height, epix.width, 3
+        )
+        assert float(np.mean(eren[5:25, 5:40])) > 235.0
+
+    # 3. CLI enhancement flags on ``dark-pdf compress``.
+    dst_cli = tmp_path / "cli_clean_res.pdf"
+    assert (
+        main(
+            [
+                "compress",
+                str(src_flat),
+                "-o",
+                str(dst_cli),
+                "--strategy",
+                "resolution",
+                "--dpi",
+                "150",
+                "--enhance-preset",
+                "high-contrast",
+                "--lightness",
+                "0.7",
+                "--darkness",
+                "0.8",
+            ]
+        )
+        == 0
+    )
+    with pymupdf.open(dst_cli) as cdoc:
+        cpix = cdoc[0].get_pixmap(dpi=150, colorspace=pymupdf.csRGB, alpha=False)
+        cren = np.frombuffer(cpix.samples, dtype=np.uint8).reshape(
+            cpix.height, cpix.width, 3
+        )
+        assert float(np.mean(cren[5:40, 5:120])) > 230.0
+        assert int(np.min(cren[50:500, 20:400])) < 80

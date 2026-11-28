@@ -214,3 +214,74 @@ def test_compress_settings_persist_across_sessions(
     assert w2.resolution_options_group.isVisible() is True
     assert w2.mrc_options_group.isVisible() is False
     w2.close()
+
+
+def test_compress_tab_background_cleanup_preview_and_settings(
+    qtbot: QtBot,
+    tmp_path: Path,
+) -> None:
+    """Compress cleanup controls brighten preview and persist via QSettings."""
+    # Create a dull gray scan (bg=180, faint ink=115) so cleanup visibly brightens it.
+    src = tmp_path / "dull_gui.pdf"
+    doc = pymupdf.open()
+    img = np.full((900, 600, 3), 180, dtype=np.uint8)
+    for y in range(120, 780, 70):
+        cv2.putText(
+            img,
+            f"Dull Scan Line {y}",
+            (30, y),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (110, 110, 110),
+            2,
+            cv2.LINE_AA,
+        )
+    with io.BytesIO() as buf:
+        Image.fromarray(img, mode="RGB").save(buf, format="JPEG", quality=90)
+        p = doc.new_page(width=144, height=216)
+        p.insert_image(p.rect, stream=buf.getvalue())
+    doc.save(src)
+    doc.close()
+
+    ini_path = tmp_path / "compress_cleanup.ini"
+    s1 = QSettings(str(ini_path), QSettings.Format.IniFormat)
+    w1 = MainWindow(settings=s1)
+    qtbot.addWidget(w1)
+    w1.show()
+
+    with qtbot.waitSignal(w1.preview_updated, timeout=5000):
+        assert w1.open_document(src)
+    with qtbot.waitSignal(w1.preview_updated, timeout=8000):
+        w1.set_active_mode("compress")
+
+    assert w1.current_compress_options().enhancement is None
+    assert w1.last_enhanced_rgb is not None
+    raw_bg_luma = float(np.mean(w1.last_enhanced_rgb[5:25, 5:100]))
+
+    # Applying High Contrast preset enables cleanup and visibly whitens background.
+    with qtbot.waitSignal(w1.preview_updated, timeout=8000):
+        w1.apply_compress_enhance_preset("high-contrast")
+
+    opts = w1.current_compress_options()
+    assert opts.enhancement is not None
+    assert opts.enhancement.page_lightness == pytest.approx(0.65)
+    assert opts.enhancement.text_darkness == pytest.approx(0.70)
+    assert opts.enhancement.flatten_shadows is True
+    assert w1.last_enhanced_rgb is not None
+    cleaned_bg_luma = float(np.mean(w1.last_enhanced_rgb[5:25, 5:100]))
+    assert cleaned_bg_luma > raw_bg_luma + 40.0
+    w1.close()
+
+    # Reopen and verify persisted cleanup settings restore cleanly.
+    s2 = QSettings(str(ini_path), QSettings.Format.IniFormat)
+    w2 = MainWindow(settings=s2)
+    qtbot.addWidget(w2)
+    w2.show()
+    opts2 = w2.current_compress_options()
+    assert w2.compress_enhance_group.isChecked() is True
+    assert opts2.enhancement is not None
+    assert opts2.enhancement.page_lightness == pytest.approx(0.65)
+    assert opts2.enhancement.text_darkness == pytest.approx(0.70)
+    assert opts2.enhancement.flatten_shadows is True
+    assert w2.compress_enhance_preset_buttons["high-contrast"].isChecked() is True
+    w2.close()

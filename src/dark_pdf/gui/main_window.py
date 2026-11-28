@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QFileDialog,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QInputDialog,
@@ -32,6 +33,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSlider,
     QSpinBox,
     QTabWidget,
@@ -205,6 +207,7 @@ class MainWindow(QMainWindow):
         self._last_open_dir: str = ""
         self._active_preset: PresetName | None = None
         self._active_compress_preset: CompressionPreset = "balanced"
+        self._active_compress_enhance_preset: PresetName | None = None
 
         self._doc: pymupdf.Document | None = None
         self._document_path: Path | None = None
@@ -522,7 +525,12 @@ class MainWindow(QMainWindow):
 
     def _build_compress_tab(self) -> QWidget:
         """Build MRC / Resolution PDF compression controls tab."""
-        tab = QWidget(self)
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+        tab = QWidget(scroll)
         layout = QVBoxLayout(tab)
         layout.setContentsMargins(6, 6, 6, 6)
         layout.setSpacing(8)
@@ -554,6 +562,64 @@ class MainWindow(QMainWindow):
             self.compress_preset_buttons[pkey] = btn
         strategy_layout.addLayout(preset_row)
         layout.addWidget(strategy_group)
+
+        # Optional background cleanup & text darkening group (same engine as Enhance).
+        self.compress_enhance_group = QGroupBox(
+            "Background Cleanup & Text Darkening", tab
+        )
+        self.compress_enhance_group.setCheckable(True)
+        self.compress_enhance_group.setChecked(False)
+        self.compress_enhance_group.toggled.connect(self._on_compress_enhance_toggled)
+        cenh_layout = QVBoxLayout(self.compress_enhance_group)
+        cenh_layout.setSpacing(6)
+
+        cenh_preset_row = QHBoxLayout()
+        cenh_preset_row.setSpacing(4)
+        self.compress_enhance_preset_buttons: dict[PresetName, QPushButton] = {}
+        for ekey, elabel in PRESET_LABELS.items():
+            short_label = "Standard" if ekey == "standard-scan" else elabel
+            ebtn = QPushButton(short_label, self.compress_enhance_group)
+            ebtn.setToolTip(elabel)
+            ebtn.setCheckable(True)
+            ebtn.clicked.connect(
+                lambda _checked=False, name=ekey: self.apply_compress_enhance_preset(
+                    name
+                )
+            )
+            cenh_preset_row.addWidget(ebtn)
+            self.compress_enhance_preset_buttons[ekey] = ebtn
+        cenh_layout.addLayout(cenh_preset_row)
+
+        self.compress_lightness_slider, self.compress_lightness_value_label = (
+            self._add_slider_row(
+                cenh_layout,
+                "Page Lightness",
+                self._on_compress_enhance_slider_changed,
+            )
+        )
+        self.compress_darkness_slider, self.compress_darkness_value_label = (
+            self._add_slider_row(
+                cenh_layout,
+                "Text Darkness",
+                self._on_compress_enhance_slider_changed,
+            )
+        )
+        self.compress_flatten_shadows_checkbox = QCheckBox(
+            "Flatten Shadows / Uneven Lighting", self.compress_enhance_group
+        )
+        self.compress_flatten_shadows_checkbox.toggled.connect(
+            self._on_compress_flatten_toggled
+        )
+        cenh_layout.addWidget(self.compress_flatten_shadows_checkbox)
+        (
+            self.compress_shadow_strength_slider,
+            self.compress_shadow_strength_value_label,
+        ) = self._add_slider_row(
+            cenh_layout,
+            "Shadow Strength",
+            self._on_compress_enhance_slider_changed,
+        )
+        layout.addWidget(self.compress_enhance_group)
 
         # MRC-specific options.
         self.mrc_options_group = QGroupBox("MRC Settings", tab)
@@ -663,7 +729,8 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(output_group)
         layout.addStretch(1)
-        return tab
+        scroll.setWidget(tab)
+        return scroll
 
     def _setup_shortcuts(self) -> None:
         """Bind standard window-level keyboard shortcuts."""
@@ -782,6 +849,34 @@ class MainWindow(QMainWindow):
         saved_show_mask = _read_bool_setting(
             self._settings, "compress/show_mask", False
         )
+        saved_cenh_enabled = _read_bool_setting(
+            self._settings, "compress/enhance_enabled", False
+        )
+        cenh_config = EnhancementConfig(
+            page_lightness=_read_float_setting(
+                self._settings, "compress/page_lightness", defaults.page_lightness
+            ),
+            text_darkness=_read_float_setting(
+                self._settings, "compress/text_darkness", defaults.text_darkness
+            ),
+            flatten_shadows=_read_bool_setting(
+                self._settings,
+                "compress/flatten_shadows",
+                defaults.flatten_shadows,
+            ),
+            shadow_strength=_read_float_setting(
+                self._settings, "compress/shadow_strength", defaults.shadow_strength
+            ),
+            grayscale=saved_comp_gray,
+        )
+        raw_cenh_preset = self._settings.value("compress/enhance_preset")
+        restored_cenh_preset: PresetName | None = None
+        if isinstance(raw_cenh_preset, str):
+            for key in PRESETS:
+                if raw_cenh_preset == key:
+                    restored_cenh_preset = key
+                    break
+
         raw_tab = self._settings.value("ui/active_tab")
         saved_tab: WindowMode = "compress" if raw_tab == "compress" else "enhance"
 
@@ -800,6 +895,9 @@ class MainWindow(QMainWindow):
             self.compress_grayscale_checkbox.setChecked(saved_comp_gray)
             self.compress_universal_jpeg_checkbox.setChecked(saved_univ_jpeg)
             self.show_mrc_mask_checkbox.setChecked(saved_show_mask)
+            self.compress_enhance_group.setChecked(saved_cenh_enabled)
+            self._apply_compress_enhance_config(cenh_config)
+            self._set_active_compress_enhance_preset(restored_cenh_preset)
             self._sync_compress_strategy_visibility()
             self.set_active_mode(saved_tab)
         finally:
@@ -853,6 +951,29 @@ class MainWindow(QMainWindow):
         self._settings.setValue("compress/universal_jpeg", comp_opts.universal_jpeg)
         self._settings.setValue(
             "compress/show_mask", self.show_mrc_mask_checkbox.isChecked()
+        )
+        self._settings.setValue(
+            "compress/enhance_enabled", self.compress_enhance_group.isChecked()
+        )
+        self._settings.setValue(
+            "compress/enhance_preset",
+            self._active_compress_enhance_preset
+            if self._active_compress_enhance_preset is not None
+            else "",
+        )
+        self._settings.setValue(
+            "compress/page_lightness", self.compress_lightness_slider.value() / 100.0
+        )
+        self._settings.setValue(
+            "compress/text_darkness", self.compress_darkness_slider.value() / 100.0
+        )
+        self._settings.setValue(
+            "compress/flatten_shadows",
+            self.compress_flatten_shadows_checkbox.isChecked(),
+        )
+        self._settings.setValue(
+            "compress/shadow_strength",
+            self.compress_shadow_strength_slider.value() / 100.0,
         )
         self._settings.sync()
 
@@ -909,6 +1030,63 @@ class MainWindow(QMainWindow):
         if self.active_mode == "compress":
             self._schedule_preview_update(immediate=True)
 
+    def _apply_compress_enhance_config(self, config: EnhancementConfig) -> None:
+        """Sync Compress-tab cleanup/darkening controls to ``config``."""
+        was_updating = self._updating_controls
+        self._updating_controls = True
+        try:
+            self.compress_lightness_slider.setValue(
+                int(round(config.page_lightness * 100))
+            )
+            self.compress_darkness_slider.setValue(
+                int(round(config.text_darkness * 100))
+            )
+            self.compress_flatten_shadows_checkbox.setChecked(config.flatten_shadows)
+            self.compress_shadow_strength_slider.setValue(
+                int(round(config.shadow_strength * 100))
+            )
+            self.compress_shadow_strength_slider.setEnabled(config.flatten_shadows)
+        finally:
+            self._updating_controls = was_updating
+
+    def _set_active_compress_enhance_preset(self, preset: PresetName | None) -> None:
+        """Update Compress-tab enhancement preset button checked states."""
+        self._active_compress_enhance_preset = preset
+        for key, btn in self.compress_enhance_preset_buttons.items():
+            btn.blockSignals(True)
+            try:
+                btn.setChecked(key == preset)
+            finally:
+                btn.blockSignals(False)
+
+    def apply_compress_enhance_preset(self, preset_name: PresetName) -> None:
+        """Enable Compress-tab cleanup/darkening and apply a named preset."""
+        config = PRESETS[preset_name]
+        self._updating_controls = True
+        try:
+            self.compress_enhance_group.setChecked(True)
+            self._apply_compress_enhance_config(config)
+            self._set_active_compress_enhance_preset(preset_name)
+        finally:
+            self._updating_controls = False
+        self.statusBar().showMessage(
+            f"Applied cleanup preset in Compress mode: {PRESET_LABELS[preset_name]}"
+        )
+        if self.active_mode == "compress":
+            self._schedule_preview_update(immediate=True)
+
+    def current_compress_enhancement(self) -> EnhancementConfig | None:
+        """Return active Compress-tab ``EnhancementConfig``, or ``None`` if disabled."""
+        if not self.compress_enhance_group.isChecked():
+            return None
+        return EnhancementConfig(
+            page_lightness=self.compress_lightness_slider.value() / 100.0,
+            text_darkness=self.compress_darkness_slider.value() / 100.0,
+            flatten_shadows=self.compress_flatten_shadows_checkbox.isChecked(),
+            shadow_strength=self.compress_shadow_strength_slider.value() / 100.0,
+            grayscale=self.compress_grayscale_checkbox.isChecked(),
+        )
+
     def current_compress_options(self) -> CompressionOptions:
         """Build :class:`CompressionOptions` from the Compress tab controls."""
         mask_data = self.compress_mask_dpi_combo.currentData()
@@ -941,6 +1119,7 @@ class MainWindow(QMainWindow):
             grayscale=self.compress_grayscale_checkbox.isChecked(),
             universal_jpeg=self.compress_universal_jpeg_checkbox.isChecked(),
             page_range=raw_range if raw_range else None,
+            enhancement=self.current_compress_enhancement(),
         )
 
     def _set_active_preset_indicator(self, preset_name: PresetName | None) -> None:
@@ -1620,6 +1799,7 @@ class MainWindow(QMainWindow):
         self.compress_strategy_combo.setEnabled(not busy)
         for btn in self.compress_preset_buttons.values():
             btn.setEnabled(not busy)
+        self.compress_enhance_group.setEnabled(not busy)
         self.compress_mask_dpi_combo.setEnabled(not busy)
         self.compress_layer_dpi_combo.setEnabled(not busy)
         self.show_mrc_mask_checkbox.setEnabled(not busy)
@@ -1650,6 +1830,23 @@ class MainWindow(QMainWindow):
     def _on_compress_control_changed(self, *_args: object) -> None:
         if not self._updating_controls and self._doc is not None:
             self._schedule_preview_update(immediate=True)
+
+    def _on_compress_enhance_toggled(self, _checked: bool) -> None:
+        if not self._updating_controls and self._doc is not None:
+            self._schedule_preview_update(immediate=True)
+
+    def _on_compress_enhance_slider_changed(self, _value: int) -> None:
+        if not self._updating_controls:
+            self._set_active_compress_enhance_preset(None)
+            if self._doc is not None and self.active_mode == "compress":
+                self._schedule_preview_update(immediate=False)
+
+    def _on_compress_flatten_toggled(self, checked: bool) -> None:
+        self.compress_shadow_strength_slider.setEnabled(checked)
+        if not self._updating_controls:
+            self._set_active_compress_enhance_preset(None)
+            if self._doc is not None and self.active_mode == "compress":
+                self._schedule_preview_update(immediate=True)
 
     def _on_open_shortcut(self) -> None:
         if not self.is_busy:
