@@ -47,19 +47,33 @@ def default_compressed_output_path(input_path: Path) -> Path:
     return input_path.with_name(f"{input_path.stem}_compressed.pdf")
 
 
-def _parse_positive_dpi(raw: str) -> int:
-    """Parse a strictly positive integer DPI flag."""
-    try:
-        value = int(raw.strip())
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(
-            f"Invalid DPI {raw!r}: expected a positive integer."
-        ) from exc
-    if value <= 0:
-        raise argparse.ArgumentTypeError(
-            f"Invalid DPI {raw!r}: DPI must be a positive integer."
-        )
-    return value
+def _parse_compress_preset(raw: str) -> CompressionPreset:
+    """Parse ``--preset`` for compress, accepting ``'sharpest'`` as an alias."""
+    token = raw.strip().lower().replace("_", "-")
+    if token == "sharpest":
+        return "sharp-text"
+    for key in COMPRESS_PRESET_LABELS:
+        if token == key:
+            return key
+    valid = ", ".join((*COMPRESS_PRESET_LABELS.keys(), "sharpest"))
+    raise argparse.ArgumentTypeError(
+        f"Invalid preset {raw!r}: expected one of {valid}."
+    )
+
+
+def _flag_is_original(argv: Sequence[str], flag: str) -> bool:
+    """Return ``True`` if ``flag`` was explicitly set to ``'original'`` in ``argv``."""
+    for idx, token in enumerate(argv):
+        lowered = token.strip().lower()
+        if lowered == f"{flag}=original":
+            return True
+        if (
+            lowered == flag
+            and idx + 1 < len(argv)
+            and argv[idx + 1].strip().lower() == "original"
+        ):
+            return True
+    return False
 
 
 def _parse_dpi(raw: str) -> int | None:
@@ -250,21 +264,30 @@ def build_compress_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--preset",
-        choices=tuple(COMPRESS_PRESET_LABELS.keys()),
+        type=_parse_compress_preset,
         default="balanced",
-        help="Compression preset: 'smallest', 'balanced' (default), or 'sharp-text'.",
+        help=(
+            "Compression preset: 'smallest', 'balanced' (default), "
+            "'sharpest' (or 'sharp-text'), or 'original'."
+        ),
     )
     parser.add_argument(
         "--mask-dpi",
-        type=_parse_positive_dpi,
+        type=_parse_dpi,
         default=None,
-        help="MRC 1-bit text mask DPI override (default: preset cap).",
+        help=(
+            "MRC 1-bit text mask DPI override, or 'original' to keep each "
+            "page's native DPI (default: preset cap)."
+        ),
     )
     parser.add_argument(
         "--layer-dpi",
-        type=_parse_positive_dpi,
+        type=_parse_dpi,
         default=None,
-        help="MRC background/foreground layer DPI override (default: preset).",
+        help=(
+            "MRC background/foreground layer DPI override, or 'original' to "
+            "keep each page's native DPI (default: preset)."
+        ),
     )
     parser.add_argument(
         "--dpi",
@@ -407,11 +430,10 @@ def _run_compress_cli(argv: Sequence[str]) -> int:
         else default_compressed_output_path(input_path)
     )
 
-    # Distinguish explicit '--dpi original' from omitted '--dpi'.
-    keep_original_dpi = any(
-        token.strip().lower() == "original" or token.strip().lower() == "--dpi=original"
-        for token in argv
-    )
+    # Distinguish explicit '--*dpi original' from omitted flags.
+    keep_original_mask_dpi = _flag_is_original(argv, "--mask-dpi")
+    keep_original_layer_dpi = _flag_is_original(argv, "--layer-dpi")
+    keep_original_dpi = _flag_is_original(argv, "--dpi")
 
     try:
         strategy: CompressionStrategy = args.strategy
@@ -422,7 +444,9 @@ def _run_compress_cli(argv: Sequence[str]) -> int:
             strategy=strategy,
             preset=preset,
             mask_dpi=args.mask_dpi,
+            keep_original_mask_dpi=keep_original_mask_dpi and args.mask_dpi is None,
             layer_dpi=args.layer_dpi,
+            keep_original_layer_dpi=keep_original_layer_dpi and args.layer_dpi is None,
             target_dpi=args.dpi,
             keep_original_dpi=keep_original_dpi and args.dpi is None,
             resolution_codec=codec,

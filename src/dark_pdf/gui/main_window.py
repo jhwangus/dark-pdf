@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QInputDialog,
@@ -46,7 +47,9 @@ from dark_pdf.compression import COMPRESSION_LABELS, CompressionMode
 from dark_pdf.compressor import (
     COMPRESS_PRESET_LABELS,
     COMPRESS_STRATEGY_LABELS,
+    MRC_PRESETS,
     RESOLUTION_CODEC_LABELS,
+    RESOLUTION_PRESETS,
     CompressionOptions,
     CompressionPreset,
     CompressionStats,
@@ -94,16 +97,20 @@ DPI_OPTIONS: tuple[tuple[str, int | None], ...] = (
     ("200 DPI — Balanced", 200),
     ("300 DPI — Print Quality", 300),
 )
-MRC_MASK_DPI_OPTIONS: tuple[tuple[str, int | None], ...] = (
+MRC_MASK_DPI_OPTIONS: tuple[tuple[str, int | str | None], ...] = (
     ("Auto (Preset)", None),
+    ("Original DPI", "original"),
     ("150 DPI", 150),
     ("200 DPI", 200),
     ("300 DPI", 300),
     ("400 DPI", 400),
 )
-MRC_LAYER_DPI_OPTIONS: tuple[tuple[str, int | None], ...] = (
+MRC_LAYER_DPI_OPTIONS: tuple[tuple[str, int | str | None], ...] = (
     ("Auto (Preset)", None),
+    ("Original DPI", "original"),
+    ("50 DPI", 50),
     ("72 DPI", 72),
+    ("96 DPI", 96),
     ("100 DPI", 100),
     ("150 DPI", 150),
 )
@@ -168,6 +175,26 @@ def _read_dpi_setting(settings: QSettings, key: str) -> int | None:
     text = str(raw).strip().lower()
     if not text or text == _ORIGINAL_DPI_SETTING:
         return None
+    try:
+        parsed = int(text)
+    except ValueError:
+        return None
+    return parsed if parsed > 0 else None
+
+
+def _read_optional_dpi_combo_setting(
+    settings: QSettings,
+    key: str,
+) -> int | str | None:
+    """Read a compress DPI dropdown setting (auto -> None, 'original', or int)."""
+    raw = settings.value(key)
+    if raw is None:
+        return None
+    text = str(raw).strip().lower()
+    if not text or text == _AUTO_DPI_SETTING:
+        return None
+    if text == _ORIGINAL_DPI_SETTING:
+        return _ORIGINAL_DPI_SETTING
     try:
         parsed = int(text)
     except ValueError:
@@ -549,18 +576,38 @@ class MainWindow(QMainWindow):
         strategy_layout.addWidget(self.compress_strategy_combo)
 
         strategy_layout.addWidget(QLabel("Preset", strategy_group))
-        preset_row = QHBoxLayout()
-        preset_row.setSpacing(4)
+        preset_grid = QGridLayout()
+        preset_grid.setSpacing(4)
         self.compress_preset_buttons: dict[CompressionPreset, QPushButton] = {}
-        for pkey, plabel in COMPRESS_PRESET_LABELS.items():
+        for idx, (pkey, plabel) in enumerate(COMPRESS_PRESET_LABELS.items()):
             btn = QPushButton(plabel, strategy_group)
             btn.setCheckable(True)
+            mrc_spec = MRC_PRESETS[pkey]
+            res_spec = RESOLUTION_PRESETS[pkey]
+            mask_txt = (
+                "Original"
+                if mrc_spec.mask_dpi_cap is None
+                else f"{mrc_spec.mask_dpi_cap} DPI"
+            )
+            layer_txt = (
+                "Original"
+                if mrc_spec.layer_dpi is None
+                else f"{mrc_spec.layer_dpi} DPI"
+            )
+            res_txt = (
+                "Original"
+                if res_spec.target_dpi is None
+                else f"{res_spec.target_dpi} DPI"
+            )
+            btn.setToolTip(
+                f"MRC: {mask_txt} mask / {layer_txt} layers | Resolution: {res_txt}"
+            )
             btn.clicked.connect(
                 lambda _checked=False, name=pkey: self.apply_compress_preset(name)
             )
-            preset_row.addWidget(btn)
+            preset_grid.addWidget(btn, idx // 2, idx % 2)
             self.compress_preset_buttons[pkey] = btn
-        strategy_layout.addLayout(preset_row)
+        strategy_layout.addLayout(preset_grid)
         layout.addWidget(strategy_group)
 
         # Optional background cleanup & text darkening group (same engine as Enhance).
@@ -818,19 +865,15 @@ class MainWindow(QMainWindow):
                     saved_cpreset = p_key
                     break
 
-        saved_mask_dpi = _read_dpi_setting(self._settings, "compress/mask_dpi")
-        saved_layer_dpi = _read_dpi_setting(self._settings, "compress/layer_dpi")
-        raw_tdpi = self._settings.value("compress/target_dpi")
-        saved_target_dpi: int | str | None = None
-        if (
-            isinstance(raw_tdpi, str)
-            and raw_tdpi.strip().lower() == _ORIGINAL_DPI_SETTING
-        ):
-            saved_target_dpi = _ORIGINAL_DPI_SETTING
-        else:
-            parsed_tdpi = _read_dpi_setting(self._settings, "compress/target_dpi")
-            if parsed_tdpi is not None:
-                saved_target_dpi = parsed_tdpi
+        saved_mask_dpi = _read_optional_dpi_combo_setting(
+            self._settings, "compress/mask_dpi"
+        )
+        saved_layer_dpi = _read_optional_dpi_combo_setting(
+            self._settings, "compress/layer_dpi"
+        )
+        saved_target_dpi = _read_optional_dpi_combo_setting(
+            self._settings, "compress/target_dpi"
+        )
 
         raw_codec = self._settings.value("compress/codec")
         saved_codec: ResolutionCodec = "auto"
@@ -931,14 +974,21 @@ class MainWindow(QMainWindow):
         comp_opts = self.current_compress_options()
         self._settings.setValue("compress/strategy", comp_opts.strategy)
         self._settings.setValue("compress/preset", comp_opts.preset)
-        self._settings.setValue(
-            "compress/mask_dpi",
-            _AUTO_DPI_SETTING if comp_opts.mask_dpi is None else comp_opts.mask_dpi,
-        )
-        self._settings.setValue(
-            "compress/layer_dpi",
-            _AUTO_DPI_SETTING if comp_opts.layer_dpi is None else comp_opts.layer_dpi,
-        )
+        if comp_opts.keep_original_mask_dpi:
+            mdpi_val: str | int = _ORIGINAL_DPI_SETTING
+        elif comp_opts.mask_dpi is not None:
+            mdpi_val = comp_opts.mask_dpi
+        else:
+            mdpi_val = _AUTO_DPI_SETTING
+        self._settings.setValue("compress/mask_dpi", mdpi_val)
+
+        if comp_opts.keep_original_layer_dpi:
+            ldpi_val: str | int = _ORIGINAL_DPI_SETTING
+        elif comp_opts.layer_dpi is not None:
+            ldpi_val = comp_opts.layer_dpi
+        else:
+            ldpi_val = _AUTO_DPI_SETTING
+        self._settings.setValue("compress/layer_dpi", ldpi_val)
         if comp_opts.keep_original_dpi:
             tdpi_val: str | int = _ORIGINAL_DPI_SETTING
         elif comp_opts.target_dpi is not None:
@@ -1090,9 +1140,11 @@ class MainWindow(QMainWindow):
     def current_compress_options(self) -> CompressionOptions:
         """Build :class:`CompressionOptions` from the Compress tab controls."""
         mask_data = self.compress_mask_dpi_combo.currentData()
+        keep_orig_mask = mask_data == _ORIGINAL_DPI_SETTING
         mask_dpi = int(mask_data) if isinstance(mask_data, int) else None
 
         layer_data = self.compress_layer_dpi_combo.currentData()
+        keep_orig_layer = layer_data == _ORIGINAL_DPI_SETTING
         layer_dpi = int(layer_data) if isinstance(layer_data, int) else None
 
         tdpi_data = self.compress_target_dpi_combo.currentData()
@@ -1112,7 +1164,9 @@ class MainWindow(QMainWindow):
             strategy=self.selected_compress_strategy(),
             preset=self._active_compress_preset,
             mask_dpi=mask_dpi,
+            keep_original_mask_dpi=keep_orig_mask,
             layer_dpi=layer_dpi,
+            keep_original_layer_dpi=keep_orig_layer,
             target_dpi=target_dpi,
             keep_original_dpi=keep_orig,
             resolution_codec=codec,

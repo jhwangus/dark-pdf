@@ -13,6 +13,7 @@ from PIL import Image
 
 from dark_pdf.cli import main
 from dark_pdf.compressor import (
+    MRC_PRESETS,
     CompressionOptions,
     classify_page,
     compress_pdf,
@@ -632,3 +633,96 @@ def test_compress_with_background_cleanup_and_text_darkening_flat_and_existing_m
         )
         assert float(np.mean(cren[5:40, 5:120])) > 230.0
         assert int(np.min(cren[50:500, 20:400])) < 80
+
+
+def test_original_preset_and_original_mrc_dpi_preserve_native_resolution(
+    tmp_path: Path,
+) -> None:
+    """Original preset and Original MRC DPI options keep native resolution."""
+    src_mrc = _create_existing_mrc_pdf(tmp_path / "existing_orig.pdf")
+    dst_orig_preset = tmp_path / "existing_orig_preset.pdf"
+    dst_cli_orig = tmp_path / "existing_cli_orig.pdf"
+
+    # Existing MRC has 300 DPI (1200x1800) fg; preset='original' keeps 1200x1800!
+    stats = compress_pdf(
+        src_mrc,
+        dst_orig_preset,
+        CompressionOptions(strategy="mrc", preset="original"),
+    )
+    assert stats.mrc_recompressed_pages == 1
+    assert stats.output_bytes < stats.input_bytes
+    with pymupdf.open(dst_orig_preset) as odoc:
+        fg_widths = sorted(im[2] for im in odoc[0].get_images(full=True) if im[4] == 8)
+        assert max(fg_widths) == 1200
+
+    # CLI accepts --preset original, --mask-dpi original, and --layer-dpi original.
+    assert (
+        main(
+            [
+                "compress",
+                str(src_mrc),
+                "-o",
+                str(dst_cli_orig),
+                "--strategy",
+                "mrc",
+                "--preset",
+                "balanced",
+                "--mask-dpi",
+                "original",
+                "--layer-dpi",
+                "original",
+            ]
+        )
+        == 0
+    )
+    with pymupdf.open(dst_cli_orig) as cdoc:
+        cli_widths = sorted(im[2] for im in cdoc[0].get_images(full=True) if im[4] == 8)
+        assert max(cli_widths) == 1200
+
+    # Resolution mode with preset='original' keeps native 300 DPI without downsampling.
+    src_flat = _create_flat_scanned_text_pdf(tmp_path / "flat_orig.pdf")
+    dst_res_orig = tmp_path / "flat_res_orig.pdf"
+    compress_pdf(
+        src_flat,
+        dst_res_orig,
+        CompressionOptions(strategy="resolution", preset="original"),
+    )
+    with pymupdf.open(dst_res_orig) as rdoc:
+        r_img = rdoc.extract_image(rdoc[0].get_images()[0][0])
+        assert r_img["width"] == 1200
+        assert r_img["height"] == 1800
+
+    # All MRC presets preserve Original mask DPI and map layers to 72/96/150/Original.
+    assert MRC_PRESETS["smallest"].mask_dpi_cap is None
+    assert MRC_PRESETS["smallest"].layer_dpi == 72
+    assert MRC_PRESETS["balanced"].mask_dpi_cap is None
+    assert MRC_PRESETS["balanced"].layer_dpi == 96
+    assert MRC_PRESETS["sharp-text"].mask_dpi_cap is None
+    assert MRC_PRESETS["sharp-text"].layer_dpi == 150
+    assert MRC_PRESETS["original"].mask_dpi_cap is None
+    assert MRC_PRESETS["original"].layer_dpi is None
+
+    # Smallest MRC preset keeps the full 300 DPI (1200x1800) 1-bit text mask sharp.
+    dst_smallest = tmp_path / "flat_smallest_mrc.pdf"
+    compress_pdf(
+        src_flat,
+        dst_smallest,
+        CompressionOptions(strategy="mrc", preset="smallest"),
+    )
+    with pymupdf.open(dst_smallest) as sdoc:
+        mask_dims = [
+            (im[2], im[3])
+            for im in sdoc[0].get_images(full=True)
+            if sdoc.xref_get_key(im[0], "ImageMask")[1] == "true"
+        ]
+        assert (1200, 1800) in mask_dims
+
+    # CLI accepts '--preset sharpest' as an alias for 'sharp-text'.
+    dst_sharpest = tmp_path / "cli_sharpest.pdf"
+    assert (
+        main(
+            ["compress", str(src_flat), "-o", str(dst_sharpest), "--preset", "sharpest"]
+        )
+        == 0
+    )
+    assert dst_sharpest.is_file()

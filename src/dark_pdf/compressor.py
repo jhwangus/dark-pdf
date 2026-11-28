@@ -55,7 +55,7 @@ from dark_pdf.pipeline import (
 )
 
 CompressionStrategy = Literal["mrc", "resolution"]
-CompressionPreset = Literal["smallest", "balanced", "sharp-text"]
+CompressionPreset = Literal["smallest", "balanced", "sharp-text", "original"]
 ResolutionCodec = Literal["auto", "jpeg", "gray4", "bw1"]
 PageKind = Literal["mrc", "vector", "flat_raster"]
 
@@ -67,7 +67,8 @@ COMPRESS_STRATEGY_LABELS: dict[CompressionStrategy, str] = {
 COMPRESS_PRESET_LABELS: dict[CompressionPreset, str] = {
     "smallest": "Smallest",
     "balanced": "Balanced",
-    "sharp-text": "Sharp Text",
+    "sharp-text": "Sharpest",
+    "original": "Original",
 }
 
 RESOLUTION_CODEC_LABELS: dict[ResolutionCodec, str] = {
@@ -82,8 +83,8 @@ RESOLUTION_CODEC_LABELS: dict[ResolutionCodec, str] = {
 class MrcPresetSpec:
     """Default parameters for an MRC compression preset."""
 
-    mask_dpi_cap: int
-    layer_dpi: int
+    mask_dpi_cap: int | None
+    layer_dpi: int | None
     jpeg_quality: int
     jpx_db: int
 
@@ -92,20 +93,23 @@ class MrcPresetSpec:
 class ResolutionPresetSpec:
     """Default parameters for a resolution-based compression preset."""
 
-    target_dpi: int
+    target_dpi: int | None
     jpeg_quality: int
     jpx_db: int
 
 
 MRC_PRESETS: dict[CompressionPreset, MrcPresetSpec] = {
     "smallest": MrcPresetSpec(
-        mask_dpi_cap=200, layer_dpi=72, jpeg_quality=45, jpx_db=27
+        mask_dpi_cap=None, layer_dpi=72, jpeg_quality=45, jpx_db=27
     ),
     "balanced": MrcPresetSpec(
-        mask_dpi_cap=300, layer_dpi=100, jpeg_quality=58, jpx_db=30
+        mask_dpi_cap=None, layer_dpi=96, jpeg_quality=58, jpx_db=30
     ),
     "sharp-text": MrcPresetSpec(
-        mask_dpi_cap=400, layer_dpi=150, jpeg_quality=72, jpx_db=34
+        mask_dpi_cap=None, layer_dpi=150, jpeg_quality=72, jpx_db=34
+    ),
+    "original": MrcPresetSpec(
+        mask_dpi_cap=None, layer_dpi=None, jpeg_quality=78, jpx_db=35
     ),
 }
 
@@ -113,6 +117,7 @@ RESOLUTION_PRESETS: dict[CompressionPreset, ResolutionPresetSpec] = {
     "smallest": ResolutionPresetSpec(target_dpi=120, jpeg_quality=55, jpx_db=29),
     "balanced": ResolutionPresetSpec(target_dpi=150, jpeg_quality=68, jpx_db=32),
     "sharp-text": ResolutionPresetSpec(target_dpi=200, jpeg_quality=80, jpx_db=36),
+    "original": ResolutionPresetSpec(target_dpi=None, jpeg_quality=82, jpx_db=36),
 }
 
 _STORE_SHRINK_INTERVAL = 16
@@ -129,11 +134,16 @@ class CompressionOptions:
 
     Attributes:
         strategy: Compression strategy (``"mrc"`` or ``"resolution"``).
-        preset: Quality/size preset (``"smallest"``, ``"balanced"``, ``"sharp-text"``).
+        preset: Quality/size preset (``"smallest"``, ``"balanced"``,
+            ``"sharp-text"``, or ``"original"``).
         mask_dpi: Optional explicit MRC 1-bit text mask DPI override, or ``None``
             to use the active preset cap (clamped to original DPI).
+        keep_original_mask_dpi: When ``True`` in MRC mode (and ``mask_dpi`` is
+            ``None``), preserve each page's native original DPI for the mask.
         layer_dpi: Optional explicit MRC background/foreground DPI override, or
             ``None`` to use the active preset layer DPI.
+        keep_original_layer_dpi: When ``True`` in MRC mode (and ``layer_dpi`` is
+            ``None``), preserve each page's native original DPI for layers.
         target_dpi: Optional explicit Resolution target DPI override, or ``None``
             to use the active preset target DPI.
         keep_original_dpi: When ``True`` in Resolution mode (and ``target_dpi`` is
@@ -156,7 +166,9 @@ class CompressionOptions:
     strategy: CompressionStrategy = "mrc"
     preset: CompressionPreset = "balanced"
     mask_dpi: int | None = None
+    keep_original_mask_dpi: bool = False
     layer_dpi: int | None = None
+    keep_original_layer_dpi: bool = False
     target_dpi: int | None = None
     keep_original_dpi: bool = False
     resolution_codec: ResolutionCodec = "auto"
@@ -326,13 +338,27 @@ def _resolve_mrc_dpis(
             if orig_dpi is not None
             else options.mask_dpi
         )
+    elif options.keep_original_mask_dpi or spec.mask_dpi_cap is None:
+        mask_dpi = source_dpi
     else:
         mask_dpi = min(source_dpi, spec.mask_dpi_cap)
-    desired_layer = (
-        options.layer_dpi if options.layer_dpi is not None else spec.layer_dpi
-    )
-    layer_dpi = min(mask_dpi, desired_layer)
+
+    if options.layer_dpi is not None:
+        layer_dpi = min(mask_dpi, options.layer_dpi)
+    elif options.keep_original_layer_dpi or spec.layer_dpi is None:
+        layer_dpi = mask_dpi
+    else:
+        layer_dpi = min(mask_dpi, spec.layer_dpi)
     return max(72, mask_dpi), max(50, layer_dpi)
+
+
+def _resolve_existing_mrc_layer_dpi(options: CompressionOptions) -> int | None:
+    """Return target layer DPI cap for existing MRC pages, or ``None`` for original."""
+    if options.layer_dpi is not None:
+        return options.layer_dpi
+    if options.keep_original_layer_dpi:
+        return None
+    return MRC_PRESETS[options.preset].layer_dpi
 
 
 def _resolve_resolution_dpi(
@@ -346,26 +372,34 @@ def _resolve_resolution_dpi(
         if orig_dpi is not None:
             return max(72, min(orig_dpi, options.target_dpi))
         return max(72, options.target_dpi)
-    if options.keep_original_dpi:
+    if options.keep_original_dpi or spec.target_dpi is None:
         return max(72, source_dpi)
     if orig_dpi is not None:
         return max(72, min(orig_dpi, spec.target_dpi))
     return max(72, spec.target_dpi)
 
 
-def _resolve_vector_image_dpi(options: CompressionOptions) -> tuple[int, int, int]:
+def _resolve_vector_image_dpi(
+    options: CompressionOptions,
+) -> tuple[int | None, int, int]:
     """Return ``(max_img_dpi, jpeg_quality, jpx_db)`` for vector-page images."""
     if options.strategy == "mrc":
         spec = MRC_PRESETS[options.preset]
-        dpi = (
-            options.layer_dpi
-            if options.layer_dpi is not None
-            else max(spec.layer_dpi, 150)
-        )
+        if options.layer_dpi is not None:
+            dpi: int | None = options.layer_dpi
+        elif options.keep_original_layer_dpi or spec.layer_dpi is None:
+            dpi = None
+        else:
+            dpi = max(spec.layer_dpi, 150)
         return dpi, min(85, spec.jpeg_quality + 12), min(38, spec.jpx_db + 4)
     res_spec = RESOLUTION_PRESETS[options.preset]
-    dpi = options.target_dpi if options.target_dpi is not None else res_spec.target_dpi
-    return dpi, res_spec.jpeg_quality, res_spec.jpx_db
+    if options.target_dpi is not None:
+        res_dpi: int | None = options.target_dpi
+    elif options.keep_original_dpi or res_spec.target_dpi is None:
+        res_dpi = None
+    else:
+        res_dpi = res_spec.target_dpi
+    return res_dpi, res_spec.jpeg_quality, res_spec.jpx_db
 
 
 def _unrotate_rgb(rgb: RGBImage, rotation: int) -> RGBImage:
@@ -820,7 +854,7 @@ def _collect_recompress_layer_jobs(
     doc: pymupdf.Document,
     page: pymupdf.Page,
     *,
-    max_dpi: int,
+    max_dpi: int | None,
     processed_xrefs: set[int],
 ) -> list[tuple[int, int, bytes, str, int, tuple[int, int] | None]]:
     """Collect unique non-mask image xrefs on ``page`` eligible for recompression."""
@@ -831,10 +865,11 @@ def _collect_recompress_layer_jobs(
 
     # Map xref -> largest bbox area entry for DPI calculation without decoding images.
     info_by_xref: dict[int, dict[str, Any]] = {}
-    for info in page.get_image_info(xrefs=True):
-        ix = int(info.get("xref", 0))
-        if ix > 0 and ix not in info_by_xref:
-            info_by_xref[ix] = info
+    if max_dpi is not None:
+        for info in page.get_image_info(xrefs=True):
+            ix = int(info.get("xref", 0))
+            if ix > 0 and ix not in info_by_xref:
+                info_by_xref[ix] = info
 
     jobs: list[tuple[int, int, bytes, str, int, tuple[int, int] | None]] = []
     for entry in entries:
@@ -861,7 +896,7 @@ def _collect_recompress_layer_jobs(
         info_entry = info_by_xref.get(xref)
         target_dims = (
             _compute_image_target_dims(info_entry, max_dpi)
-            if info_entry is not None
+            if (max_dpi is not None and info_entry is not None)
             else None
         )
         jobs.append(
@@ -1153,11 +1188,7 @@ def compress_pdf(
                         continue
 
                     if page_kind == "mrc" and opts.strategy == "mrc":
-                        layer_dpi = (
-                            opts.layer_dpi
-                            if opts.layer_dpi is not None
-                            else mrc_spec.layer_dpi
-                        )
+                        layer_dpi = _resolve_existing_mrc_layer_dpi(opts)
                         if executor is not None:
                             out_doc.insert_pdf(
                                 src_doc, from_page=page_idx, to_page=page_idx
@@ -1466,11 +1497,7 @@ def preview_compress_page(
                 detail_label = "Vector"
             elif page_kind == "mrc" and options.strategy == "mrc":
                 spec = MRC_PRESETS[options.preset]
-                layer_dpi = (
-                    options.layer_dpi
-                    if options.layer_dpi is not None
-                    else spec.layer_dpi
-                )
+                layer_dpi = _resolve_existing_mrc_layer_dpi(options)
                 tmp_doc.insert_pdf(src_doc, from_page=page_index, to_page=page_index)
                 jobs = _collect_recompress_layer_jobs(
                     tmp_doc, tmp_doc[0], max_dpi=layer_dpi, processed_xrefs=set()
@@ -1495,9 +1522,10 @@ def preview_compress_page(
                 compressed_bytes = (
                     detect_page_original_image_bytes(tmp_doc, tmp_doc[0]) or 0
                 )
-                detail_label = (
-                    f"MRC {layer_dpi} DPI layers" if updated else "Kept Original"
+                layer_tag = (
+                    f"{layer_dpi} DPI" if layer_dpi is not None else "Original DPI"
                 )
+                detail_label = f"MRC {layer_tag} layers" if updated else "Kept Original"
                 if show_mask_overlay:
                     mask_for_overlay = _extract_existing_mrc_mask(tmp_doc, tmp_doc[0])
             elif options.strategy == "mrc":

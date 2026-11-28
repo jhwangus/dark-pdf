@@ -285,3 +285,55 @@ def test_compress_tab_background_cleanup_preview_and_settings(
     assert opts2.enhancement.flatten_shadows is True
     assert w2.compress_enhance_preset_buttons["high-contrast"].isChecked() is True
     w2.close()
+
+
+def test_compress_original_preset_and_mrc_original_dpi_dropdowns_persist(
+    qtbot: QtBot,
+    tmp_path: Path,
+) -> None:
+    """Original preset and Original DPI in both MRC dropdowns work and persist."""
+    ini_path = tmp_path / "compress_orig.ini"
+    s1 = QSettings(str(ini_path), QSettings.Format.IniFormat)
+    w1 = MainWindow(settings=s1)
+    qtbot.addWidget(w1)
+    w1.show()
+
+    assert "original" in w1.compress_preset_buttons
+    assert w1.compress_preset_buttons["sharp-text"].text() == "Sharpest"
+    mask_values = [
+        w1.compress_mask_dpi_combo.itemData(i)
+        for i in range(w1.compress_mask_dpi_combo.count())
+    ]
+    layer_values = [
+        w1.compress_layer_dpi_combo.itemData(i)
+        for i in range(w1.compress_layer_dpi_combo.count())
+    ]
+    assert "original" in mask_values
+    assert "original" in layer_values
+    assert 50 in layer_values
+    assert 96 in layer_values
+
+    w1.set_active_mode("compress")
+    w1.apply_compress_preset("original")
+    w1.compress_mask_dpi_combo.setCurrentIndex(mask_values.index("original"))
+    w1.compress_layer_dpi_combo.setCurrentIndex(layer_values.index("original"))
+
+    opts1 = w1.current_compress_options()
+    assert opts1.preset == "original"
+    assert opts1.mask_dpi is None
+    assert opts1.keep_original_mask_dpi is True
+    assert opts1.layer_dpi is None
+    assert opts1.keep_original_layer_dpi is True
+    w1.close()
+
+    s2 = QSettings(str(ini_path), QSettings.Format.IniFormat)
+    w2 = MainWindow(settings=s2)
+    qtbot.addWidget(w2)
+    w2.show()
+
+    opts2 = w2.current_compress_options()
+    assert opts2.preset == "original"
+    assert w2.compress_preset_buttons["original"].isChecked() is True
+    assert opts2.keep_original_mask_dpi is True
+    assert opts2.keep_original_layer_dpi is True
+    w2.close()

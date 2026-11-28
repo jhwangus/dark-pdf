@@ -30,7 +30,7 @@ _MAX_TEXT_LUMA = 215
 _MIN_MASK_RATIO = 0.001
 _MAX_PHOTO_BLOB_AREA_RATIO = 0.025
 _DARK_BANNER_LUMA = 110.0
-_UNIFORM_BG_STD_THRESHOLD = 2.5
+_UNIFORM_BG_STD_THRESHOLD = 3.5
 _UNIFORM_INK_CHROMA_P95 = 22.0
 _UNIFORM_INK_LUMA_STD = 40.0
 _MIN_LAYER_DIM = 16
@@ -330,8 +330,9 @@ def _build_halo_free_background(
     # Lightly smooth paper grain outside photo/banner regions without altering tone.
     has_photo_zones = bool(np.any(photo_mask))
     if not has_photo_zones:
-        bg_std = float(np.std(bg_rgb.astype(np.float32)))
-        if bg_std < _UNIFORM_BG_STD_THRESHOLD:
+        # Measure spatial std per channel so uniform tinted/warm paper still collapses.
+        bg_spatial_std = float(np.max(np.std(bg_rgb.astype(np.float32), axis=(0, 1))))
+        if bg_spatial_std < _UNIFORM_BG_STD_THRESHOLD:
             median_col = np.rint(np.median(bg_rgb.reshape(-1, 3), axis=0)).astype(
                 np.uint8
             )
@@ -704,13 +705,17 @@ def encode_layer_smallest(
             and width >= 16
             and height >= 16
         ):
+            # Guard low-variance smooth paper layers against OpenJPEG DC drift
+            # at low dB targets (which can shift pure white 255 down to ~224).
+            spatial_std = float(np.max(np.std(rgb.astype(np.float32), axis=(0, 1))))
+            eff_jpx_db = max(38, jpx_db) if spatial_std < 10.0 else jpx_db
             try:
                 with io.BytesIO() as jpx_buf:
                     pil_img.save(
                         jpx_buf,
                         format="JPEG2000",
                         quality_mode="dB",
-                        quality_layers=[max(20, min(50, jpx_db))],
+                        quality_layers=[max(20, min(50, eff_jpx_db))],
                     )
                     jpx_data = jpx_buf.getvalue()
                 if len(jpx_data) < len(best_data):
