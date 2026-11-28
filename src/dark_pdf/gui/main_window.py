@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import pymupdf
@@ -33,12 +34,23 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSlider,
     QSpinBox,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
-from dark_pdf.cli import default_output_path
+from dark_pdf.cli import default_compressed_output_path, default_output_path
 from dark_pdf.compression import COMPRESSION_LABELS, CompressionMode
+from dark_pdf.compressor import (
+    COMPRESS_PRESET_LABELS,
+    COMPRESS_STRATEGY_LABELS,
+    RESOLUTION_CODEC_LABELS,
+    CompressionOptions,
+    CompressionPreset,
+    CompressionStats,
+    CompressionStrategy,
+    ResolutionCodec,
+)
 from dark_pdf.enhancer import (
     PRESET_LABELS,
     PRESETS,
@@ -47,7 +59,12 @@ from dark_pdf.enhancer import (
     RGBImage,
 )
 from dark_pdf.gui.preview_pane import SideBySidePreview
-from dark_pdf.gui.workers import PdfExportWorker, PreviewEnhancementWorker
+from dark_pdf.gui.workers import (
+    PdfCompressWorker,
+    PdfExportWorker,
+    PreviewCompressionWorker,
+    PreviewEnhancementWorker,
+)
 from dark_pdf.pipeline import (
     DEFAULT_VECTOR_DPI,
     ExportOptions,
@@ -75,7 +92,33 @@ DPI_OPTIONS: tuple[tuple[str, int | None], ...] = (
     ("200 DPI — Balanced", 200),
     ("300 DPI — Print Quality", 300),
 )
+MRC_MASK_DPI_OPTIONS: tuple[tuple[str, int | None], ...] = (
+    ("Auto (Preset)", None),
+    ("150 DPI", 150),
+    ("200 DPI", 200),
+    ("300 DPI", 300),
+    ("400 DPI", 400),
+)
+MRC_LAYER_DPI_OPTIONS: tuple[tuple[str, int | None], ...] = (
+    ("Auto (Preset)", None),
+    ("72 DPI", 72),
+    ("100 DPI", 100),
+    ("150 DPI", 150),
+)
+COMPRESS_TARGET_DPI_OPTIONS: tuple[tuple[str, int | str | None], ...] = (
+    ("Auto (Preset)", None),
+    ("Original DPI", "original"),
+    ("72 DPI — Draft", 72),
+    ("96 DPI — Screen", 96),
+    ("120 DPI — Compact", 120),
+    ("150 DPI — Smaller", 150),
+    ("200 DPI — Balanced", 200),
+    ("300 DPI — Print Quality", 300),
+)
 _ORIGINAL_DPI_SETTING = "original"
+_AUTO_DPI_SETTING = "auto"
+
+WindowMode = Literal["enhance", "compress"]
 
 
 def _read_bool_setting(settings: QSettings, key: str, default: bool) -> bool:
@@ -131,13 +174,17 @@ def _read_dpi_setting(settings: QSettings, key: str) -> int | None:
 
 
 class MainWindow(QMainWindow):
-    """Desktop window for previewing, tuning, and exporting enhanced PDFs."""
+    """Desktop window for previewing, tuning, enhancing, and compressing PDFs."""
 
     preview_updated = Signal()
     export_progress = Signal(int, int)
     export_finished = Signal(str)
     export_cancelled = Signal()
     export_failed = Signal(str)
+    compress_progress = Signal(int, int)
+    compress_finished = Signal(object)
+    compress_cancelled = Signal()
+    compress_failed = Signal(str)
 
     def __init__(
         self,
@@ -157,6 +204,7 @@ class MainWindow(QMainWindow):
         )
         self._last_open_dir: str = ""
         self._active_preset: PresetName | None = None
+        self._active_compress_preset: CompressionPreset = "balanced"
 
         self._doc: pymupdf.Document | None = None
         self._document_path: Path | None = None
@@ -170,10 +218,15 @@ class MainWindow(QMainWindow):
         self._last_enhanced_rgb: RGBImage | None = None
         self._last_estimated_bytes: int | None = None
         self._last_estimated_approx: bool = False
+        self._last_compressed_bytes: int | None = None
+        self._last_compress_detail: str = ""
         self._preview_request_id: int = 0
         self._updating_controls: bool = False
         self._active_export_worker: PdfExportWorker | None = None
-        self._active_preview_workers: dict[int, PreviewEnhancementWorker] = {}
+        self._active_compress_worker: PdfCompressWorker | None = None
+        self._active_preview_workers: dict[
+            int, PreviewEnhancementWorker | PreviewCompressionWorker
+        ] = {}
 
         self._thread_pool = QThreadPool(self)
         self._thread_pool.setMaxThreadCount(2)
@@ -232,6 +285,35 @@ class MainWindow(QMainWindow):
     def is_exporting(self) -> bool:
         """Return ``True`` while a background PDF export is active."""
         return self._active_export_worker is not None
+
+    @property
+    def is_compressing(self) -> bool:
+        """Return ``True`` while a background PDF compression is active."""
+        return self._active_compress_worker is not None
+
+    @property
+    def is_busy(self) -> bool:
+        """Return ``True`` while either background export or compression is running."""
+        return self.is_exporting or self.is_compressing
+
+    @property
+    def active_mode(self) -> WindowMode:
+        """Return ``"compress"`` when the Compress tab is active, else ``"enhance"``."""
+        return "compress" if self.mode_tabs.currentIndex() == 1 else "enhance"
+
+    @property
+    def last_compressed_bytes(self) -> int | None:
+        """Return the most recent WYSIWYG compressed preview byte count."""
+        return self._last_compressed_bytes
+
+    @property
+    def last_compress_detail(self) -> str:
+        """Return the strategy detail label for the latest compressed preview."""
+        return self._last_compress_detail
+
+    def set_active_mode(self, mode: WindowMode) -> None:
+        """Switch the sidebar tab between ``"enhance"`` and ``"compress"``."""
+        self.mode_tabs.setCurrentIndex(1 if mode == "compress" else 0)
 
     def _build_ui(self) -> None:
         """Construct the toolbar, control sidebar, side-by-side preview, and status."""
@@ -309,15 +391,27 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Ready — open or drop a PDF file.")
 
     def _build_sidebar(self) -> QWidget:
-        """Build presets, enhancement sliders, and export controls sidebar."""
-        sidebar = QWidget(self)
-        sidebar.setFixedWidth(280)
-        layout = QVBoxLayout(sidebar)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(10)
+        """Build tabbed Enhance | Compress sidebar controls."""
+        self.mode_tabs = QTabWidget(self)
+        self.mode_tabs.setFixedWidth(295)
+
+        enhance_tab = self._build_enhance_tab()
+        compress_tab = self._build_compress_tab()
+
+        self.mode_tabs.addTab(enhance_tab, "Enhance")
+        self.mode_tabs.addTab(compress_tab, "Compress")
+        self.mode_tabs.currentChanged.connect(self._on_mode_tab_changed)
+        return self.mode_tabs
+
+    def _build_enhance_tab(self) -> QWidget:
+        """Build presets, enhancement sliders, and export controls tab."""
+        tab = QWidget(self)
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(8)
 
         # Presets group.
-        preset_group = QGroupBox("Presets", sidebar)
+        preset_group = QGroupBox("Presets", tab)
         preset_layout = QVBoxLayout(preset_group)
         self.preset_buttons: dict[PresetName, QPushButton] = {}
         for key, label in PRESET_LABELS.items():
@@ -331,9 +425,9 @@ class MainWindow(QMainWindow):
         layout.addWidget(preset_group)
 
         # Enhancement controls group.
-        controls_group = QGroupBox("Enhancement", sidebar)
+        controls_group = QGroupBox("Enhancement", tab)
         controls_layout = QVBoxLayout(controls_group)
-        controls_layout.setSpacing(8)
+        controls_layout.setSpacing(6)
 
         self.lightness_slider, self.lightness_value_label = self._add_slider_row(
             controls_layout,
@@ -367,9 +461,9 @@ class MainWindow(QMainWindow):
         layout.addWidget(controls_group)
 
         # Export group.
-        export_group = QGroupBox("Export", sidebar)
+        export_group = QGroupBox("Export", tab)
         export_layout = QVBoxLayout(export_group)
-        export_layout.setSpacing(8)
+        export_layout.setSpacing(6)
 
         export_layout.addWidget(QLabel("Resolution (DPI)", export_group))
         self.dpi_combo = QComboBox(export_group)
@@ -424,7 +518,152 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(export_group)
         layout.addStretch(1)
-        return sidebar
+        return tab
+
+    def _build_compress_tab(self) -> QWidget:
+        """Build MRC / Resolution PDF compression controls tab."""
+        tab = QWidget(self)
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(8)
+
+        # Strategy & Presets group.
+        strategy_group = QGroupBox("Compression Strategy", tab)
+        strategy_layout = QVBoxLayout(strategy_group)
+        strategy_layout.setSpacing(6)
+
+        self.compress_strategy_combo = QComboBox(strategy_group)
+        for strat_key, strat_label in COMPRESS_STRATEGY_LABELS.items():
+            self.compress_strategy_combo.addItem(strat_label, strat_key)
+        self.compress_strategy_combo.currentIndexChanged.connect(
+            self._on_compress_strategy_changed
+        )
+        strategy_layout.addWidget(self.compress_strategy_combo)
+
+        strategy_layout.addWidget(QLabel("Preset", strategy_group))
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(4)
+        self.compress_preset_buttons: dict[CompressionPreset, QPushButton] = {}
+        for pkey, plabel in COMPRESS_PRESET_LABELS.items():
+            btn = QPushButton(plabel, strategy_group)
+            btn.setCheckable(True)
+            btn.clicked.connect(
+                lambda _checked=False, name=pkey: self.apply_compress_preset(name)
+            )
+            preset_row.addWidget(btn)
+            self.compress_preset_buttons[pkey] = btn
+        strategy_layout.addLayout(preset_row)
+        layout.addWidget(strategy_group)
+
+        # MRC-specific options.
+        self.mrc_options_group = QGroupBox("MRC Settings", tab)
+        mrc_layout = QVBoxLayout(self.mrc_options_group)
+        mrc_layout.setSpacing(6)
+
+        mrc_layout.addWidget(QLabel("Text Mask Resolution", self.mrc_options_group))
+        self.compress_mask_dpi_combo = QComboBox(self.mrc_options_group)
+        for label, dpi_val in MRC_MASK_DPI_OPTIONS:
+            self.compress_mask_dpi_combo.addItem(label, dpi_val)
+        self.compress_mask_dpi_combo.currentIndexChanged.connect(
+            self._on_compress_control_changed
+        )
+        mrc_layout.addWidget(self.compress_mask_dpi_combo)
+
+        mrc_layout.addWidget(
+            QLabel("Background / Foreground DPI", self.mrc_options_group)
+        )
+        self.compress_layer_dpi_combo = QComboBox(self.mrc_options_group)
+        for label, dpi_val in MRC_LAYER_DPI_OPTIONS:
+            self.compress_layer_dpi_combo.addItem(label, dpi_val)
+        self.compress_layer_dpi_combo.currentIndexChanged.connect(
+            self._on_compress_control_changed
+        )
+        mrc_layout.addWidget(self.compress_layer_dpi_combo)
+
+        self.show_mrc_mask_checkbox = QCheckBox(
+            "Show MRC Text Mask", self.mrc_options_group
+        )
+        self.show_mrc_mask_checkbox.toggled.connect(self._on_compress_control_changed)
+        mrc_layout.addWidget(self.show_mrc_mask_checkbox)
+        layout.addWidget(self.mrc_options_group)
+
+        # Resolution-specific options.
+        self.resolution_options_group = QGroupBox("Resolution Settings", tab)
+        res_layout = QVBoxLayout(self.resolution_options_group)
+        res_layout.setSpacing(6)
+
+        res_layout.addWidget(QLabel("Target Resolution", self.resolution_options_group))
+        self.compress_target_dpi_combo = QComboBox(self.resolution_options_group)
+        for label, val in COMPRESS_TARGET_DPI_OPTIONS:
+            self.compress_target_dpi_combo.addItem(label, val)
+        self.compress_target_dpi_combo.currentIndexChanged.connect(
+            self._on_compress_control_changed
+        )
+        res_layout.addWidget(self.compress_target_dpi_combo)
+
+        res_layout.addWidget(QLabel("Codec", self.resolution_options_group))
+        self.compress_codec_combo = QComboBox(self.resolution_options_group)
+        for ckey, clabel in RESOLUTION_CODEC_LABELS.items():
+            self.compress_codec_combo.addItem(clabel, ckey)
+        self.compress_codec_combo.currentIndexChanged.connect(
+            self._on_compress_control_changed
+        )
+        res_layout.addWidget(self.compress_codec_combo)
+        self.resolution_options_group.hide()
+        layout.addWidget(self.resolution_options_group)
+
+        # Shared compression options & action.
+        output_group = QGroupBox("Output", tab)
+        output_layout = QVBoxLayout(output_group)
+        output_layout.setSpacing(6)
+
+        self.compress_grayscale_checkbox = QCheckBox("Grayscale", output_group)
+        self.compress_grayscale_checkbox.toggled.connect(
+            self._on_compress_control_changed
+        )
+        output_layout.addWidget(self.compress_grayscale_checkbox)
+
+        self.compress_universal_jpeg_checkbox = QCheckBox(
+            "Universal JPEG only (legacy viewers)", output_group
+        )
+        self.compress_universal_jpeg_checkbox.toggled.connect(
+            self._on_compress_control_changed
+        )
+        output_layout.addWidget(self.compress_universal_jpeg_checkbox)
+
+        output_layout.addWidget(QLabel("Pages to Compress (optional)", output_group))
+        self.compress_page_range_input = QLineEdit(output_group)
+        self.compress_page_range_input.setPlaceholderText("All pages (e.g. 2-49)")
+        output_layout.addWidget(self.compress_page_range_input)
+
+        comp_hint = QLabel(
+            "Preserves text layers, bookmarks & links. Pages never inflate.",
+            output_group,
+        )
+        comp_hint.setWordWrap(True)
+        comp_hint.setStyleSheet("color: #666; font-size: 11px;")
+        output_layout.addWidget(comp_hint)
+
+        self.compress_button = QPushButton("Compress PDF...", output_group)
+        self.compress_button.setToolTip("Compress PDF (Ctrl+S)")
+        self.compress_button.clicked.connect(self.trigger_compress)
+        output_layout.addWidget(self.compress_button)
+
+        self.compress_progress_bar = QProgressBar(output_group)
+        self.compress_progress_bar.setMinimum(0)
+        self.compress_progress_bar.setMaximum(100)
+        self.compress_progress_bar.setValue(0)
+        self.compress_progress_bar.hide()
+        output_layout.addWidget(self.compress_progress_bar)
+
+        self.cancel_compress_button = QPushButton("Cancel Compression", output_group)
+        self.cancel_compress_button.clicked.connect(self.cancel_compress)
+        self.cancel_compress_button.hide()
+        output_layout.addWidget(self.cancel_compress_button)
+
+        layout.addWidget(output_group)
+        layout.addStretch(1)
+        return tab
 
     def _setup_shortcuts(self) -> None:
         """Bind standard window-level keyboard shortcuts."""
@@ -434,7 +673,7 @@ class MainWindow(QMainWindow):
 
         self.export_shortcut = QShortcut(QKeySequence.StandardKey.Save, self)
         self.export_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
-        self.export_shortcut.activated.connect(self.trigger_export)
+        self.export_shortcut.activated.connect(self._on_save_shortcut)
 
         self.fit_shortcut = QShortcut(QKeySequence("Ctrl+0"), self)
         self.fit_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
@@ -495,19 +734,83 @@ class MainWindow(QMainWindow):
             self._settings, "export/auto_grayscale", True
         )
 
+        # Compress tab persisted settings.
+        raw_strat = self._settings.value("compress/strategy")
+        saved_strat: CompressionStrategy = "mrc"
+        if isinstance(raw_strat, str):
+            for s_key in COMPRESS_STRATEGY_LABELS:
+                if raw_strat == s_key:
+                    saved_strat = s_key
+                    break
+
+        raw_cpreset = self._settings.value("compress/preset")
+        saved_cpreset: CompressionPreset = "balanced"
+        if isinstance(raw_cpreset, str):
+            for p_key in COMPRESS_PRESET_LABELS:
+                if raw_cpreset == p_key:
+                    saved_cpreset = p_key
+                    break
+
+        saved_mask_dpi = _read_dpi_setting(self._settings, "compress/mask_dpi")
+        saved_layer_dpi = _read_dpi_setting(self._settings, "compress/layer_dpi")
+        raw_tdpi = self._settings.value("compress/target_dpi")
+        saved_target_dpi: int | str | None = None
+        if (
+            isinstance(raw_tdpi, str)
+            and raw_tdpi.strip().lower() == _ORIGINAL_DPI_SETTING
+        ):
+            saved_target_dpi = _ORIGINAL_DPI_SETTING
+        else:
+            parsed_tdpi = _read_dpi_setting(self._settings, "compress/target_dpi")
+            if parsed_tdpi is not None:
+                saved_target_dpi = parsed_tdpi
+
+        raw_codec = self._settings.value("compress/codec")
+        saved_codec: ResolutionCodec = "auto"
+        if isinstance(raw_codec, str):
+            for c_key in RESOLUTION_CODEC_LABELS:
+                if raw_codec == c_key:
+                    saved_codec = c_key
+                    break
+
+        saved_comp_gray = _read_bool_setting(
+            self._settings, "compress/grayscale", False
+        )
+        saved_univ_jpeg = _read_bool_setting(
+            self._settings, "compress/universal_jpeg", False
+        )
+        saved_show_mask = _read_bool_setting(
+            self._settings, "compress/show_mask", False
+        )
+        raw_tab = self._settings.value("ui/active_tab")
+        saved_tab: WindowMode = "compress" if raw_tab == "compress" else "enhance"
+
         self._updating_controls = True
         try:
             self.set_selected_dpi(saved_dpi)
             self.set_selected_compression(saved_comp)
             self.auto_grayscale_checkbox.setChecked(saved_auto_gray)
+
+            self._set_combo_by_data(self.compress_strategy_combo, saved_strat)
+            self._set_active_compress_preset_indicator(saved_cpreset)
+            self._set_combo_by_data(self.compress_mask_dpi_combo, saved_mask_dpi)
+            self._set_combo_by_data(self.compress_layer_dpi_combo, saved_layer_dpi)
+            self._set_combo_by_data(self.compress_target_dpi_combo, saved_target_dpi)
+            self._set_combo_by_data(self.compress_codec_combo, saved_codec)
+            self.compress_grayscale_checkbox.setChecked(saved_comp_gray)
+            self.compress_universal_jpeg_checkbox.setChecked(saved_univ_jpeg)
+            self.show_mrc_mask_checkbox.setChecked(saved_show_mask)
+            self._sync_compress_strategy_visibility()
+            self.set_active_mode(saved_tab)
         finally:
             self._updating_controls = False
 
     def save_settings(self) -> None:
-        """Persist window geometry, last folder, enhancement controls, and DPI."""
+        """Persist window geometry, last folder, enhancement, and compress settings."""
         config = self.current_config()
         self._settings.setValue("window/geometry", self.saveGeometry())
         self._settings.setValue("paths/last_open_dir", self._last_open_dir)
+        self._settings.setValue("ui/active_tab", self.active_mode)
         self._settings.setValue("enhancement/page_lightness", config.page_lightness)
         self._settings.setValue("enhancement/text_darkness", config.text_darkness)
         self._settings.setValue("enhancement/flatten_shadows", config.flatten_shadows)
@@ -526,7 +829,119 @@ class MainWindow(QMainWindow):
         self._settings.setValue(
             "export/auto_grayscale", self.auto_grayscale_checkbox.isChecked()
         )
+
+        comp_opts = self.current_compress_options()
+        self._settings.setValue("compress/strategy", comp_opts.strategy)
+        self._settings.setValue("compress/preset", comp_opts.preset)
+        self._settings.setValue(
+            "compress/mask_dpi",
+            _AUTO_DPI_SETTING if comp_opts.mask_dpi is None else comp_opts.mask_dpi,
+        )
+        self._settings.setValue(
+            "compress/layer_dpi",
+            _AUTO_DPI_SETTING if comp_opts.layer_dpi is None else comp_opts.layer_dpi,
+        )
+        if comp_opts.keep_original_dpi:
+            tdpi_val: str | int = _ORIGINAL_DPI_SETTING
+        elif comp_opts.target_dpi is not None:
+            tdpi_val = comp_opts.target_dpi
+        else:
+            tdpi_val = _AUTO_DPI_SETTING
+        self._settings.setValue("compress/target_dpi", tdpi_val)
+        self._settings.setValue("compress/codec", comp_opts.resolution_codec)
+        self._settings.setValue("compress/grayscale", comp_opts.grayscale)
+        self._settings.setValue("compress/universal_jpeg", comp_opts.universal_jpeg)
+        self._settings.setValue(
+            "compress/show_mask", self.show_mrc_mask_checkbox.isChecked()
+        )
         self._settings.sync()
+
+    @staticmethod
+    def _set_combo_by_data(combo: QComboBox, target: object) -> None:
+        """Select the first combo item matching ``target`` data (or index 0)."""
+        for idx in range(combo.count()):
+            if combo.itemData(idx) == target:
+                combo.setCurrentIndex(idx)
+                return
+        combo.setCurrentIndex(0)
+
+    def _set_active_compress_preset_indicator(self, preset: CompressionPreset) -> None:
+        """Update Compress preset button checked states without triggering clicks."""
+        self._active_compress_preset = preset
+        for key, btn in self.compress_preset_buttons.items():
+            btn.blockSignals(True)
+            try:
+                btn.setChecked(key == preset)
+            finally:
+                btn.blockSignals(False)
+
+    def _sync_compress_strategy_visibility(self) -> None:
+        """Show MRC settings or Resolution settings to match the active strategy."""
+        is_mrc = self.selected_compress_strategy() == "mrc"
+        self.mrc_options_group.setVisible(is_mrc)
+        self.resolution_options_group.setVisible(not is_mrc)
+
+    def selected_compress_strategy(self) -> CompressionStrategy:
+        """Return the active Compress tab strategy."""
+        data = self.compress_strategy_combo.currentData()
+        if data == "resolution":
+            return "resolution"
+        return "mrc"
+
+    def set_selected_compress_strategy(self, strategy: CompressionStrategy) -> None:
+        """Select ``strategy`` in the Compress strategy dropdown."""
+        self._set_combo_by_data(self.compress_strategy_combo, strategy)
+        self._sync_compress_strategy_visibility()
+
+    def apply_compress_preset(self, preset: CompressionPreset) -> None:
+        """Activate a Compress preset, resetting custom DPI overrides to Auto."""
+        self._updating_controls = True
+        try:
+            self._set_active_compress_preset_indicator(preset)
+            self.compress_mask_dpi_combo.setCurrentIndex(0)
+            self.compress_layer_dpi_combo.setCurrentIndex(0)
+            self.compress_target_dpi_combo.setCurrentIndex(0)
+        finally:
+            self._updating_controls = False
+        self.statusBar().showMessage(
+            f"Applied compression preset: {COMPRESS_PRESET_LABELS[preset]}"
+        )
+        if self.active_mode == "compress":
+            self._schedule_preview_update(immediate=True)
+
+    def current_compress_options(self) -> CompressionOptions:
+        """Build :class:`CompressionOptions` from the Compress tab controls."""
+        mask_data = self.compress_mask_dpi_combo.currentData()
+        mask_dpi = int(mask_data) if isinstance(mask_data, int) else None
+
+        layer_data = self.compress_layer_dpi_combo.currentData()
+        layer_dpi = int(layer_data) if isinstance(layer_data, int) else None
+
+        tdpi_data = self.compress_target_dpi_combo.currentData()
+        keep_orig = tdpi_data == _ORIGINAL_DPI_SETTING
+        target_dpi = int(tdpi_data) if isinstance(tdpi_data, int) else None
+
+        codec_data = self.compress_codec_combo.currentData()
+        codec: ResolutionCodec = "auto"
+        if isinstance(codec_data, str):
+            for c_key in RESOLUTION_CODEC_LABELS:
+                if codec_data == c_key:
+                    codec = c_key
+                    break
+
+        raw_range = self.compress_page_range_input.text().strip()
+        return CompressionOptions(
+            strategy=self.selected_compress_strategy(),
+            preset=self._active_compress_preset,
+            mask_dpi=mask_dpi,
+            layer_dpi=layer_dpi,
+            target_dpi=target_dpi,
+            keep_original_dpi=keep_orig,
+            resolution_codec=codec,
+            grayscale=self.compress_grayscale_checkbox.isChecked(),
+            universal_jpeg=self.compress_universal_jpeg_checkbox.isChecked(),
+            page_range=raw_range if raw_range else None,
+        )
 
     def _set_active_preset_indicator(self, preset_name: PresetName | None) -> None:
         """Update preset button checked states without triggering clicks."""
@@ -624,13 +1039,21 @@ class MainWindow(QMainWindow):
         self.dpi_combo.setItemText(0, original_label)
 
         if self._doc is not None:
-            self.preview.set_dpi_labels(
-                self._current_page_original_dpi,
-                self.effective_page_dpi(),
-                original_bytes=self._current_page_original_bytes,
-                enhanced_bytes=self._last_estimated_bytes,
-                enhanced_bytes_approximate=self._last_estimated_approx,
-            )
+            if self.active_mode == "compress":
+                self.preview.set_compress_labels(
+                    self._current_page_original_dpi,
+                    original_bytes=self._current_page_original_bytes,
+                    compressed_bytes=self._last_compressed_bytes,
+                    detail_label=self._last_compress_detail,
+                )
+            else:
+                self.preview.set_dpi_labels(
+                    self._current_page_original_dpi,
+                    self.effective_page_dpi(),
+                    original_bytes=self._current_page_original_bytes,
+                    enhanced_bytes=self._last_estimated_bytes,
+                    enhanced_bytes_approximate=self._last_estimated_approx,
+                )
 
     def current_export_options(self) -> ExportOptions:
         """Build ``ExportOptions`` from the current UI controls."""
@@ -691,10 +1114,10 @@ class MainWindow(QMainWindow):
         Returns:
             ``True`` if opened successfully, ``False`` otherwise.
         """
-        if self.is_exporting:
+        if self.is_busy:
             self._show_error(
-                "Export in Progress",
-                "Cancel or wait for the current export before opening another PDF.",
+                "Operation in Progress",
+                "Cancel or wait for the current operation before opening another PDF.",
             )
             return False
 
@@ -729,6 +1152,7 @@ class MainWindow(QMainWindow):
         self._last_open_dir = str(pdf_path.parent)
         self._current_page_index = 0
         self.page_range_input.clear()
+        self.compress_page_range_input.clear()
 
         self.file_label.setText(pdf_path.name)
         self.setWindowTitle(f"Dark PDF — {pdf_path.name}")
@@ -742,7 +1166,7 @@ class MainWindow(QMainWindow):
         Returns:
             ``True`` if an export worker was started, ``False`` otherwise.
         """
-        if self._document_path is None or self._doc is None or self.is_exporting:
+        if self._document_path is None or self._doc is None or self.is_busy:
             return False
 
         options = self.current_export_options()
@@ -791,7 +1215,7 @@ class MainWindow(QMainWindow):
         Returns:
             ``True`` if export started, ``False`` otherwise.
         """
-        if self._document_path is None or self._doc is None or self.is_exporting:
+        if self._document_path is None or self._doc is None or self.is_busy:
             return False
 
         dst = Path(output_path)
@@ -867,6 +1291,130 @@ class MainWindow(QMainWindow):
         self._show_error("Export Failed", message)
         self.export_failed.emit(message)
 
+    def trigger_compress(self) -> bool:
+        """Validate compression settings, prompt Save As, and launch background run."""
+        if self._document_path is None or self._doc is None or self.is_busy:
+            return False
+
+        options = self.current_compress_options()
+        try:
+            parse_page_range(options.page_range, self.page_count)
+        except ValueError as exc:
+            self._show_error("Invalid Page Range", str(exc))
+            return False
+
+        suggested = default_compressed_output_path(self._document_path)
+        selected, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save Compressed PDF",
+            str(suggested),
+            "PDF Files (*.pdf)",
+        )
+        if not selected:
+            return False
+
+        output_path = Path(selected)
+        if output_path.suffix.lower() != ".pdf":
+            output_path = output_path.with_suffix(".pdf")
+
+        if output_path.resolve() == self._document_path.resolve():
+            self._show_error(
+                "Cannot Overwrite Original",
+                "Please choose a different file name to avoid overwriting "
+                "the open input PDF.",
+            )
+            return False
+
+        return self.start_compress(output_path, options=options)
+
+    def start_compress(
+        self,
+        output_path: Path | str,
+        *,
+        options: CompressionOptions | None = None,
+    ) -> bool:
+        """Start compressing the open document to ``output_path`` in the background."""
+        if self._document_path is None or self._doc is None or self.is_busy:
+            return False
+
+        dst = Path(output_path)
+        opts = options if options is not None else self.current_compress_options()
+
+        try:
+            parse_page_range(opts.page_range, self.page_count)
+        except ValueError as exc:
+            self._show_error("Invalid Page Range", str(exc))
+            return False
+
+        worker = PdfCompressWorker(
+            input_path=self._document_path,
+            output_path=dst,
+            options=opts,
+            password=self._document_password,
+        )
+        worker.signals.progress.connect(self._on_compress_progress)
+        worker.signals.finished.connect(self._on_compress_finished)
+        worker.signals.cancelled.connect(self._on_compress_cancelled)
+        worker.signals.failed.connect(self._on_compress_failed)
+
+        self._active_compress_worker = worker
+        self.compress_progress_bar.setMaximum(max(1, self.page_count))
+        self.compress_progress_bar.setValue(0)
+        self.compress_progress_bar.show()
+        self.cancel_compress_button.setEnabled(True)
+        self.cancel_compress_button.show()
+        self._update_navigation_state()
+        self.statusBar().showMessage(f"Compressing to {dst.name}...")
+
+        self._thread_pool.start(worker)
+        return True
+
+    def cancel_compress(self) -> None:
+        """Request cancellation of the currently running background compression."""
+        if self._active_compress_worker is None:
+            return
+        self.cancel_compress_button.setEnabled(False)
+        self.statusBar().showMessage("Cancelling compression...")
+        self._active_compress_worker.cancel()
+
+    def _finish_compress_ui(self) -> None:
+        """Reset compression progress widgets and re-enable controls."""
+        self._active_compress_worker = None
+        self.compress_progress_bar.hide()
+        self.cancel_compress_button.hide()
+        self._update_navigation_state()
+
+    def _on_compress_progress(self, completed: int, total: int) -> None:
+        self.compress_progress_bar.setMaximum(max(1, total))
+        self.compress_progress_bar.setValue(completed)
+        if completed >= total:
+            self.statusBar().showMessage(
+                f"Optimizing and saving PDF ({completed} of {total})..."
+            )
+        else:
+            self.statusBar().showMessage(f"Compressing page {completed} of {total}...")
+        self.compress_progress.emit(completed, total)
+
+    def _on_compress_finished(self, stats_obj: object) -> None:
+        self._finish_compress_ui()
+        if isinstance(stats_obj, CompressionStats):
+            self.statusBar().showMessage(
+                f"Compressed {stats_obj.output_path.name}: {stats_obj.format_summary()}"
+            )
+        else:
+            self.statusBar().showMessage("Compression complete.")
+        self.compress_finished.emit(stats_obj)
+
+    def _on_compress_cancelled(self) -> None:
+        self._finish_compress_ui()
+        self.statusBar().showMessage("Compression cancelled.")
+        self.compress_cancelled.emit()
+
+    def _on_compress_failed(self, message: str) -> None:
+        self._finish_compress_ui()
+        self._show_error("Compression Failed", message)
+        self.compress_failed.emit(message)
+
     def go_to_page(self, page_number: int) -> None:
         """Navigate to a 1-based ``page_number`` in the open document."""
         if self._doc is None:
@@ -898,6 +1446,8 @@ class MainWindow(QMainWindow):
         )
         self._last_estimated_bytes = None
         self._last_estimated_approx = False
+        self._last_compressed_bytes = None
+        self._last_compress_detail = ""
         rgb = render_page_rgb(page, dpi=_PREVIEW_DPI)
         self._current_original_rgb = rgb
         self.preview.set_original_image(rgb, reset_view=reset_view)
@@ -918,11 +1468,32 @@ class MainWindow(QMainWindow):
             self._debounce_timer.start()
 
     def _dispatch_preview_worker(self) -> None:
-        """Launch a background worker for the latest enhancement configuration."""
+        """Launch a background preview worker for the active Enhance or Compress tab."""
         if self._current_original_rgb is None:
             return
         self._preview_request_id += 1
         request_id = self._preview_request_id
+
+        if self.active_mode == "compress":
+            if self._document_path is None:
+                return
+            comp_worker = PreviewCompressionWorker(
+                request_id=request_id,
+                input_path=self._document_path,
+                page_index=self._current_page_index,
+                options=self.current_compress_options(),
+                password=self._document_password,
+                preview_dpi=_PREVIEW_DPI,
+                show_mask_overlay=self.show_mrc_mask_checkbox.isChecked(),
+            )
+            comp_worker.signals.finished.connect(self._on_compress_preview_ready)
+            comp_worker.signals.failed.connect(self._on_preview_failed)
+            self._active_preview_workers[request_id] = comp_worker
+            if not self.is_busy:
+                self.statusBar().showMessage("Updating compressed preview...")
+            self._thread_pool.start(comp_worker)
+            return
+
         config = self.current_config()
 
         target_dpi = self.effective_page_dpi()
@@ -947,9 +1518,36 @@ class MainWindow(QMainWindow):
         worker.signals.finished.connect(self._on_preview_ready)
         worker.signals.failed.connect(self._on_preview_failed)
         self._active_preview_workers[request_id] = worker
-        if not self.is_exporting:
+        if not self.is_busy:
             self.statusBar().showMessage("Updating preview...")
         self._thread_pool.start(worker)
+
+    def _on_compress_preview_ready(
+        self,
+        request_id: int,
+        preview_obj: object,
+        compressed_bytes: int,
+        detail_label: str,
+        _has_mask: bool,
+    ) -> None:
+        """Display the real compressed preview if it matches the latest request."""
+        self._active_preview_workers.pop(request_id, None)
+        if request_id != self._preview_request_id:
+            return
+        if not isinstance(preview_obj, np.ndarray):
+            return
+        preview_rgb: RGBImage = preview_obj
+        self._last_enhanced_rgb = preview_rgb
+        self._last_compressed_bytes = compressed_bytes
+        self._last_compress_detail = detail_label
+        self.preview.set_enhanced_image(preview_rgb, reset_view=False)
+        self._update_dpi_display()
+        if self._doc is not None and not self.is_busy:
+            self.statusBar().showMessage(
+                f"Page {self._current_page_index + 1} of {len(self._doc)} "
+                f"compressed preview ready ({detail_label})."
+            )
+        self.preview_updated.emit()
 
     def _on_preview_ready(
         self,
@@ -987,7 +1585,7 @@ class MainWindow(QMainWindow):
         """Enable/disable navigation, zoom, and export controls for current state."""
         total = self.page_count
         has_doc = total > 0
-        exporting = self.is_exporting
+        busy = self.is_busy
 
         self.page_spinbox.blockSignals(True)
         try:
@@ -997,27 +1595,64 @@ class MainWindow(QMainWindow):
         finally:
             self.page_spinbox.blockSignals(False)
 
-        self.open_button.setEnabled(not exporting)
-        self.page_spinbox.setEnabled(has_doc and not exporting)
+        self.open_button.setEnabled(not busy)
+        self.page_spinbox.setEnabled(has_doc and not busy)
         self.page_count_label.setText(f"/ {total}")
         self.prev_button.setEnabled(
-            has_doc and not exporting and self._current_page_index > 0
+            has_doc and not busy and self._current_page_index > 0
         )
         self.next_button.setEnabled(
-            has_doc and not exporting and self._current_page_index < total - 1
+            has_doc and not busy and self._current_page_index < total - 1
         )
         self.zoom_in_button.setEnabled(has_doc)
         self.zoom_out_button.setEnabled(has_doc)
         self.fit_page_button.setEnabled(has_doc)
         self.fit_width_button.setEnabled(has_doc)
-        self.export_button.setEnabled(has_doc and not exporting)
-        self.dpi_combo.setEnabled(not exporting)
-        self.compression_combo.setEnabled(not exporting)
-        self.auto_grayscale_checkbox.setEnabled(not exporting)
-        self.page_range_input.setEnabled(has_doc and not exporting)
+        self.mode_tabs.tabBar().setEnabled(not busy)
+
+        self.export_button.setEnabled(has_doc and not busy)
+        self.dpi_combo.setEnabled(not busy)
+        self.compression_combo.setEnabled(not busy)
+        self.auto_grayscale_checkbox.setEnabled(not busy)
+        self.page_range_input.setEnabled(has_doc and not busy)
+
+        self.compress_button.setEnabled(has_doc and not busy)
+        self.compress_strategy_combo.setEnabled(not busy)
+        for btn in self.compress_preset_buttons.values():
+            btn.setEnabled(not busy)
+        self.compress_mask_dpi_combo.setEnabled(not busy)
+        self.compress_layer_dpi_combo.setEnabled(not busy)
+        self.show_mrc_mask_checkbox.setEnabled(not busy)
+        self.compress_target_dpi_combo.setEnabled(not busy)
+        self.compress_codec_combo.setEnabled(not busy)
+        self.compress_grayscale_checkbox.setEnabled(not busy)
+        self.compress_universal_jpeg_checkbox.setEnabled(not busy)
+        self.compress_page_range_input.setEnabled(has_doc and not busy)
+
+    def _on_save_shortcut(self) -> None:
+        if self.active_mode == "compress":
+            self.trigger_compress()
+        else:
+            self.trigger_export()
+
+    def _on_mode_tab_changed(self, _index: int) -> None:
+        if self._updating_controls:
+            return
+        self._update_dpi_display()
+        if self._doc is not None:
+            self._schedule_preview_update(immediate=True)
+
+    def _on_compress_strategy_changed(self, _index: int) -> None:
+        self._sync_compress_strategy_visibility()
+        if not self._updating_controls and self._doc is not None:
+            self._schedule_preview_update(immediate=True)
+
+    def _on_compress_control_changed(self, *_args: object) -> None:
+        if not self._updating_controls and self._doc is not None:
+            self._schedule_preview_update(immediate=True)
 
     def _on_open_shortcut(self) -> None:
-        if not self.is_exporting:
+        if not self.is_busy:
             self._on_open_clicked()
 
     def _on_open_clicked(self) -> None:
@@ -1097,7 +1732,7 @@ class MainWindow(QMainWindow):
         in_input_widget = isinstance(focus, (QLineEdit, QAbstractSpinBox, QSlider))
         if (
             not in_input_widget
-            and not self.is_exporting
+            and not self.is_busy
             and event.modifiers() == Qt.KeyboardModifier.NoModifier
             and self.page_count > 0
         ):
@@ -1113,7 +1748,7 @@ class MainWindow(QMainWindow):
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # noqa: N802
         """Accept drag events containing a local PDF file URL."""
-        if self.is_exporting:
+        if self.is_busy:
             event.ignore()
             return
         mime = event.mimeData()
@@ -1126,7 +1761,7 @@ class MainWindow(QMainWindow):
 
     def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802
         """Open the first dropped local PDF file."""
-        if self.is_exporting:
+        if self.is_busy:
             event.ignore()
             return
         mime = event.mimeData()
@@ -1147,15 +1782,18 @@ class MainWindow(QMainWindow):
         self._document_password = None
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
-        """Persist settings, stop workers, cancel active export, and release handles."""
+        """Persist settings, stop workers, cancel active jobs, and release handles."""
         self.save_settings()
         self._debounce_timer.stop()
         self._preview_request_id += 1
         if self._active_export_worker is not None:
             self._active_export_worker.cancel()
+        if self._active_compress_worker is not None:
+            self._active_compress_worker.cancel()
         self._thread_pool.waitForDone(5000)
         self._active_preview_workers.clear()
         self._active_export_worker = None
+        self._active_compress_worker = None
         self._close_document()
         super().closeEvent(event)
 

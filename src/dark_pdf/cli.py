@@ -9,6 +9,16 @@ from dataclasses import replace
 from pathlib import Path
 
 from dark_pdf.compression import COMPRESSION_LABELS, CompressionMode
+from dark_pdf.compressor import (
+    COMPRESS_PRESET_LABELS,
+    COMPRESS_STRATEGY_LABELS,
+    RESOLUTION_CODEC_LABELS,
+    CompressionOptions,
+    CompressionPreset,
+    CompressionStrategy,
+    ResolutionCodec,
+    compress_pdf,
+)
 from dark_pdf.enhancer import PRESETS, EnhancementConfig, get_preset
 from dark_pdf.pipeline import ExportOptions, enhance_pdf
 
@@ -23,6 +33,33 @@ def default_output_path(input_path: Path) -> Path:
         Path with ``_enhanced.pdf`` appended to the source stem in the same directory.
     """
     return input_path.with_name(f"{input_path.stem}_enhanced.pdf")
+
+
+def default_compressed_output_path(input_path: Path) -> Path:
+    """Compute the default compressed output path beside the source PDF.
+
+    Args:
+        input_path: Source PDF file path.
+
+    Returns:
+        Path with ``_compressed.pdf`` appended to the source stem in the same folder.
+    """
+    return input_path.with_name(f"{input_path.stem}_compressed.pdf")
+
+
+def _parse_positive_dpi(raw: str) -> int:
+    """Parse a strictly positive integer DPI flag."""
+    try:
+        value = int(raw.strip())
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"Invalid DPI {raw!r}: expected a positive integer."
+        ) from exc
+    if value <= 0:
+        raise argparse.ArgumentTypeError(
+            f"Invalid DPI {raw!r}: DPI must be a positive integer."
+        )
+    return value
 
 
 def _parse_dpi(raw: str) -> int | None:
@@ -52,6 +89,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="dark-pdf",
         description="Lighten PDF page backgrounds and darken text.",
+        epilog="Tip: Run 'dark-pdf compress <input> [options]' to compress a PDF.",
     )
     parser.add_argument(
         "input",
@@ -179,8 +217,153 @@ def _resolve_enhancement_config(args: argparse.Namespace) -> EnhancementConfig:
     )
 
 
+def build_compress_parser() -> argparse.ArgumentParser:
+    """Construct the CLI argument parser for ``dark-pdf compress``.
+
+    Returns:
+        Configured ``ArgumentParser`` instance for PDF compression.
+    """
+    parser = argparse.ArgumentParser(
+        prog="dark-pdf compress",
+        description=(
+            "Compress a PDF using Mixed Raster Content (MRC) or resolution "
+            "downsampling while preserving sharp text and embedded text layers."
+        ),
+    )
+    parser.add_argument(
+        "input",
+        type=Path,
+        help="Path to the input PDF file.",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        default=None,
+        help="Path to save the compressed PDF (defaults to <input>_compressed.pdf).",
+    )
+    parser.add_argument(
+        "--strategy",
+        choices=tuple(COMPRESS_STRATEGY_LABELS.keys()),
+        default="mrc",
+        help="Compression strategy: 'mrc' (default) or 'resolution'.",
+    )
+    parser.add_argument(
+        "--preset",
+        choices=tuple(COMPRESS_PRESET_LABELS.keys()),
+        default="balanced",
+        help="Compression preset: 'smallest', 'balanced' (default), or 'sharp-text'.",
+    )
+    parser.add_argument(
+        "--mask-dpi",
+        type=_parse_positive_dpi,
+        default=None,
+        help="MRC 1-bit text mask DPI override (default: preset cap).",
+    )
+    parser.add_argument(
+        "--layer-dpi",
+        type=_parse_positive_dpi,
+        default=None,
+        help="MRC background/foreground layer DPI override (default: preset).",
+    )
+    parser.add_argument(
+        "--dpi",
+        type=_parse_dpi,
+        default=None,
+        help=(
+            "Resolution mode target DPI, or 'original' to keep each page's "
+            "native DPI (default: preset DPI)."
+        ),
+    )
+    parser.add_argument(
+        "--codec",
+        choices=tuple(RESOLUTION_CODEC_LABELS.keys()),
+        default="auto",
+        help="Resolution mode codec (default: auto).",
+    )
+    parser.add_argument(
+        "--grayscale",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Convert compressed output to grayscale (default: preserve color).",
+    )
+    parser.add_argument(
+        "--universal-jpeg",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Force JPEG (/DCTDecode) instead of JPEG2000 for legacy viewers.",
+    )
+    parser.add_argument(
+        "--pages",
+        "--page-range",
+        dest="page_range",
+        type=str,
+        default=None,
+        help=(
+            "1-based page range to compress (e.g., '2-49'). "
+            "Excluded pages stay untouched in the output PDF."
+        ),
+    )
+    parser.add_argument(
+        "--password",
+        type=str,
+        default=None,
+        help="Password to unlock an encrypted input PDF.",
+    )
+    return parser
+
+
+def _run_compress_cli(argv: Sequence[str]) -> int:
+    """Execute the ``dark-pdf compress`` subcommand."""
+    parser = build_compress_parser()
+    args = parser.parse_args(argv)
+
+    input_path: Path = args.input
+    output_path: Path = (
+        args.output
+        if args.output is not None
+        else default_compressed_output_path(input_path)
+    )
+
+    # Distinguish explicit '--dpi original' from omitted '--dpi'.
+    keep_original_dpi = any(
+        token.strip().lower() == "original" or token.strip().lower() == "--dpi=original"
+        for token in argv
+    )
+
+    try:
+        strategy: CompressionStrategy = args.strategy
+        preset: CompressionPreset = args.preset
+        codec: ResolutionCodec = args.codec
+        options = CompressionOptions(
+            strategy=strategy,
+            preset=preset,
+            mask_dpi=args.mask_dpi,
+            layer_dpi=args.layer_dpi,
+            target_dpi=args.dpi,
+            keep_original_dpi=keep_original_dpi and args.dpi is None,
+            resolution_codec=codec,
+            grayscale=bool(args.grayscale),
+            universal_jpeg=bool(args.universal_jpeg),
+            page_range=args.page_range,
+        )
+        stats = compress_pdf(
+            input_path,
+            output_path,
+            options,
+            password=args.password,
+        )
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"Saved compressed PDF to {stats.output_path}")
+    print(stats.format_summary())
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    """Run the Dark PDF entry point (desktop GUI by default, or CLI with an input PDF).
+    """Run the Dark PDF entry point (desktop GUI, enhance CLI, or compress CLI).
 
     Args:
         argv: Optional sequence of command-line arguments; defaults to ``sys.argv[1:]``.
@@ -188,8 +371,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     Returns:
         Process exit status code (``0`` on success, non-zero on error).
     """
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "compress":
+        return _run_compress_cli(raw_argv[1:])
+
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
 
     input_path: Path | None = args.input
     if input_path is None:

@@ -14,6 +14,11 @@ from dark_pdf.compression import (
     apply_quantization_preview,
     estimate_export_page_bytes,
 )
+from dark_pdf.compressor import (
+    CompressionOptions,
+    compress_pdf,
+    preview_compress_page,
+)
 from dark_pdf.enhancer import EnhancementConfig, RGBImage, enhance_page_image
 from dark_pdf.pipeline import ExportCancelledError, ExportOptions, enhance_pdf
 
@@ -180,6 +185,117 @@ class PdfExportWorker(QRunnable):
             self.signals.failed.emit(str(exc))
             return
         self.signals.finished.emit(str(saved_path))
+
+    def _on_progress(self, completed: int, total: int) -> None:
+        self.signals.progress.emit(completed, total)
+
+
+class PreviewCompressionSignals(QObject):
+    """Signals emitted by :class:`PreviewCompressionWorker`."""
+
+    finished = Signal(int, object, int, str, bool)
+    failed = Signal(int, str)
+
+
+class PreviewCompressionWorker(QRunnable):
+    """Runs real single-page compression off-thread for WYSIWYG preview."""
+
+    def __init__(
+        self,
+        request_id: int,
+        input_path: Path,
+        page_index: int,
+        options: CompressionOptions,
+        *,
+        password: str | None = None,
+        preview_dpi: int = 150,
+        show_mask_overlay: bool = False,
+    ) -> None:
+        super().__init__()
+        self.setAutoDelete(False)
+        self.signals = PreviewCompressionSignals()
+        self._request_id = request_id
+        self._input_path = input_path
+        self._page_index = page_index
+        self._options = options
+        self._password = password
+        self._preview_dpi = max(1, preview_dpi)
+        self._show_mask_overlay = show_mask_overlay
+
+    def run(self) -> None:
+        """Compress the active page into memory and emit rendered RGB + size."""
+        try:
+            result = preview_compress_page(
+                self._input_path,
+                self._page_index,
+                self._options,
+                password=self._password,
+                preview_dpi=self._preview_dpi,
+                show_mask_overlay=self._show_mask_overlay,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.signals.failed.emit(self._request_id, str(exc))
+            return
+        self.signals.finished.emit(
+            self._request_id,
+            result.preview_rgb,
+            result.compressed_bytes,
+            result.detail_label,
+            result.has_mrc_mask,
+        )
+
+
+class CompressWorkerSignals(QObject):
+    """Signals emitted by :class:`PdfCompressWorker`."""
+
+    progress = Signal(int, int)
+    finished = Signal(object)
+    cancelled = Signal()
+    failed = Signal(str)
+
+
+class PdfCompressWorker(QRunnable):
+    """Runs ``compress_pdf`` off the UI thread with progress and cancellation."""
+
+    def __init__(
+        self,
+        input_path: Path,
+        output_path: Path,
+        options: CompressionOptions,
+        *,
+        password: str | None = None,
+    ) -> None:
+        super().__init__()
+        self.setAutoDelete(False)
+        self.signals = CompressWorkerSignals()
+        self._input_path = input_path
+        self._output_path = output_path
+        self._options = options
+        self._password = password
+        self._cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        """Request cooperative cancellation of the in-progress compression."""
+        self._cancel_event.set()
+
+    def run(self) -> None:
+        """Execute PDF compression and emit progress, stats, cancel, or error."""
+        try:
+            stats = compress_pdf(
+                self._input_path,
+                self._output_path,
+                self._options,
+                password=self._password,
+                progress_callback=self._on_progress,
+                is_cancelled=self._cancel_event.is_set,
+            )
+        except ExportCancelledError:
+            self.signals.cancelled.emit()
+            return
+        except Exception as exc:  # noqa: BLE001
+            self.signals.failed.emit(str(exc))
+            return
+        self.signals.finished.emit(stats)
 
     def _on_progress(self, completed: int, total: int) -> None:
         self.signals.progress.emit(completed, total)

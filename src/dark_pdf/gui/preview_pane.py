@@ -300,6 +300,50 @@ class SideBySidePreview(QWidget):
         self.original_header_label.setText(orig_text)
         self.enhanced_header_label.setText(enh_text)
 
+    def set_compress_labels(
+        self,
+        original_dpi: int | None,
+        *,
+        original_bytes: int | None = None,
+        compressed_bytes: int | None = None,
+        detail_label: str = "",
+    ) -> None:
+        """Update pane headers for Compress mode with real byte size and savings.
+
+        Args:
+            original_dpi: Detected original DPI of the active page, or ``None``
+                for a born-digital vector page.
+            original_bytes: Source page's stored raster byte size, if available.
+            compressed_bytes: Actual compressed byte size from the live preview
+                round-trip, if available.
+            detail_label: Concise strategy label
+                (e.g., ``"2-Layer MRC (300/100 DPI)"``).
+        """
+        if original_dpi is not None and original_bytes is not None:
+            orig_text = (
+                f"Original ({original_dpi} DPI, {_format_byte_size(original_bytes)})"
+            )
+        elif original_dpi is not None:
+            orig_text = f"Original ({original_dpi} DPI)"
+        else:
+            orig_text = "Original (Vector)"
+
+        parts: list[str] = []
+        if detail_label:
+            parts.append(detail_label)
+        if compressed_bytes is not None and compressed_bytes > 0:
+            parts.append(_format_byte_size(compressed_bytes))
+            if original_bytes is not None and original_bytes > 0:
+                pct = (
+                    float(original_bytes - compressed_bytes) / float(original_bytes)
+                ) * 100.0
+                sign = "-" if pct >= 0 else "+"
+                parts.append(f"{sign}{abs(pct):.0f}%")
+
+        comp_text = f"Compressed ({', '.join(parts)})" if parts else "Compressed"
+        self.original_header_label.setText(orig_text)
+        self.enhanced_header_label.setText(comp_text)
+
     def set_original_image(self, rgb: RGBImage, *, reset_view: bool = True) -> None:
         """Display the original rendered page image."""
         self._empty_label.hide()

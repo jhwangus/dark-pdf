@@ -1,0 +1,504 @@
+"""End-to-end tests for parallel MRC and Resolution PDF compression."""
+
+from __future__ import annotations
+
+import io
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pymupdf
+import pytest
+from PIL import Image
+
+from dark_pdf.cli import main
+from dark_pdf.compressor import (
+    CompressionOptions,
+    classify_page,
+    compress_pdf,
+    preview_compress_page,
+)
+from dark_pdf.pipeline import is_mrc_page
+
+
+def _create_flat_scanned_text_pdf(
+    path: Path,
+    *,
+    with_color_heading: bool = False,
+    with_dark_banner: bool = False,
+    rotate_deg: int = 0,
+    pages: int = 1,
+) -> Path:
+    """Create a realistic 300 DPI flat scanned book PDF with invisible OCR text."""
+    rng = np.random.default_rng(42)
+    doc = pymupdf.open()
+
+    for idx in range(pages):
+        # 4x6 in (288x432 pt) -> 1200x1800 px at 300 DPI.
+        h, w = 1800, 1200
+        paper = rng.integers(228, 240, size=(h, w, 3), dtype=np.uint8)
+
+        for row_idx, y in enumerate(range(140, 1320, 65)):
+            cv2.putText(
+                paper,
+                f"Page {idx + 1} Line {row_idx + 1}: Crisp scanned text 0123456789",
+                (70, y),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.95,
+                (18, 18, 18),
+                2,
+                cv2.LINE_AA,
+            )
+
+        if with_color_heading:
+            cv2.putText(
+                paper,
+                "IMPORTANT RED CHAPTER TITLE",
+                (70, 90),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                1.35,
+                (210, 20, 20),
+                3,
+                cv2.LINE_AA,
+            )
+
+        if with_dark_banner:
+            paper[1420:1580, 70:1130] = [24, 34, 58]
+            cv2.putText(
+                paper,
+                "INVERTED WHITE CALLOUT",
+                (140, 1525),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                1.4,
+                (245, 245, 245),
+                3,
+                cv2.LINE_AA,
+            )
+
+        with io.BytesIO() as buf:
+            Image.fromarray(paper, mode="RGB").save(buf, format="JPEG", quality=92)
+            page = doc.new_page(width=288, height=432)
+            page.insert_image(page.rect, stream=buf.getvalue())
+
+        if rotate_deg:
+            page.set_rotation(rotate_deg)
+
+        # Invisible OCR text layer (render_mode=3) + hyperlink.
+        page.insert_text(
+            pymupdf.Point(20, 40),
+            f"Searchable OCR Text Page {idx + 1}",
+            fontsize=10,
+            fontname="helv",
+            render_mode=3,
+        )
+        page.insert_link(
+            {
+                "kind": pymupdf.LINK_URI,
+                "from": pymupdf.Rect(20, 20, 120, 50),
+                "uri": "https://example.org/mrc-test",
+            }
+        )
+
+    doc.set_metadata({"title": "Scanned MRC Benchmark", "author": "Test Suite"})
+    doc.set_toc([[1, "Chapter 1", 1]])
+    doc.save(path, deflate=True)
+    doc.close()
+    return path
+
+
+def _create_photo_cover_pdf(path: Path) -> Path:
+    """Create a 1-page full-bleed continuous-tone gradient/photo cover PDF."""
+    h, w = 900, 600
+    yy, xx = np.mgrid[0:h, 0:w]
+    photo = np.zeros((h, w, 3), dtype=np.uint8)
+    photo[:, :, 0] = np.clip((xx / float(w)) * 220 + 20, 0, 255).astype(np.uint8)
+    photo[:, :, 1] = np.clip((yy / float(h)) * 200 + 30, 0, 255).astype(np.uint8)
+    photo[:, :, 2] = 140
+    # Add large smooth circular photo subject.
+    cv2.circle(photo, (300, 450), 190, (210, 95, 45), -1, cv2.LINE_AA)
+    cv2.circle(photo, (300, 450), 110, (45, 160, 210), -1, cv2.LINE_AA)
+
+    doc = pymupdf.open()
+    page = doc.new_page(width=144, height=216)  # 300 DPI
+    with io.BytesIO() as buf:
+        Image.fromarray(photo, mode="RGB").save(buf, format="PNG")
+        page.insert_image(page.rect, stream=buf.getvalue())
+    doc.save(path)
+    doc.close()
+    return path
+
+
+def _create_born_digital_vector_pdf(path: Path) -> Path:
+    """Create a born-digital PDF with vector text + an oversized 400 DPI photo."""
+    rng = np.random.default_rng(9)
+    doc = pymupdf.open()
+    page = doc.new_page(width=400, height=500)
+    page.insert_text(
+        pymupdf.Point(36, 60),
+        "Native Vector Title — Must Stay Infinitely Sharp",
+        fontsize=14,
+        fontname="helv",
+        color=(0.05, 0.05, 0.05),
+    )
+    page.insert_text(
+        pymupdf.Point(36, 90),
+        "Body paragraph rendered as native PDF text operators.",
+        fontsize=11,
+        fontname="helv",
+    )
+
+    # Embedded photo: 1200x800 px placed in a 180x120 pt box (~480 DPI!).
+    photo = rng.integers(40, 220, size=(800, 1200, 3), dtype=np.uint8)
+    photo = cv2.GaussianBlur(photo, (7, 7), 2.0)
+    with io.BytesIO() as buf:
+        Image.fromarray(photo, mode="RGB").save(buf, format="JPEG", quality=95)
+        page.insert_image(pymupdf.Rect(36, 130, 216, 250), stream=buf.getvalue())
+
+    doc.save(path)
+    doc.close()
+    return path
+
+
+def _create_existing_mrc_pdf(path: Path) -> Path:
+    """Create an existing 3-layer MRC PDF with bloated 300 DPI fg + 1-bit mask."""
+    rng = np.random.default_rng(31)
+    doc = pymupdf.open()
+    page = doc.new_page(width=288, height=432)  # 4x6 in
+
+    bg = rng.integers(215, 232, size=(600, 400, 3), dtype=np.uint8)  # 100 DPI
+    fg = rng.integers(20, 65, size=(1800, 1200, 3), dtype=np.uint8)  # 300 DPI bloated
+    mask = np.zeros((1800, 1200), dtype=np.uint8)
+    for y in range(180, 1600, 80):
+        mask[y : y + 14, 120:1080] = 255
+
+    with io.BytesIO() as bg_b, io.BytesIO() as fg_b, io.BytesIO() as m_b:
+        Image.fromarray(bg, mode="RGB").save(bg_b, format="JPEG", quality=92)
+        Image.fromarray(fg, mode="RGB").save(fg_b, format="JPEG", quality=92)
+        Image.fromarray(mask > 0).save(m_b, format="PNG")
+        page.insert_image(page.rect, stream=bg_b.getvalue())
+        page.insert_image(page.rect, stream=fg_b.getvalue(), mask=m_b.getvalue())
+
+    page.insert_text(
+        pymupdf.Point(20, 30),
+        "Existing MRC OCR Stream",
+        fontsize=10,
+        fontname="helv",
+        render_mode=3,
+    )
+    doc.save(path, deflate=True)
+    doc.close()
+    return path
+
+
+def test_mrc_flat_scan_compresses_sharply_and_preserves_fidelity(
+    tmp_path: Path,
+) -> None:
+    """Flat 300 DPI scan compresses to 2-layer MRC, keeping OCR, TOC, links & banner."""
+    src = _create_flat_scanned_text_pdf(
+        tmp_path / "scan.pdf",
+        with_dark_banner=True,
+        rotate_deg=90,
+    )
+    dst = tmp_path / "scan_compressed.pdf"
+
+    with pymupdf.open(src) as sdoc:
+        assert classify_page(sdoc, sdoc[0]) == "flat_raster"
+
+    stats = compress_pdf(
+        src,
+        dst,
+        CompressionOptions(strategy="mrc", preset="balanced"),
+    )
+
+    assert stats.mrc_pages == 1
+    assert stats.output_bytes < stats.input_bytes * 0.55
+    assert stats.saved_percent > 45.0
+    assert "MRC" in stats.format_summary()
+
+    with pymupdf.open(dst) as odoc:
+        opage = odoc[0]
+        assert opage.rotation == 90
+        assert "Searchable OCR Text Page 1" in opage.get_text("text")
+        assert any(
+            lk.get("uri") == "https://example.org/mrc-test" for lk in opage.get_links()
+        )
+        assert odoc.get_toc() == [[1, "Chapter 1", 1]]
+        assert odoc.metadata["title"] == "Scanned MRC Benchmark"
+
+        # Verify a genuine 1-bit /ImageMask XObject exists on the compressed page.
+        has_image_mask = any(
+            odoc.xref_get_key(im[0], "ImageMask")[1] == "true"
+            for im in opage.get_images(full=True)
+        )
+        assert has_image_mask is True
+
+        # Render and verify crisp dark text and readable white-on-dark banner.
+        pix = opage.get_pixmap(dpi=150, colorspace=pymupdf.csRGB, alpha=False)
+        ren = np.frombuffer(pix.samples, dtype=np.uint8).reshape(
+            pix.height, pix.width, 3
+        )
+        assert int(np.min(ren)) < 50
+        assert int(np.max(ren)) > 210
+
+
+def test_mrc_3layer_preserves_colored_headings_and_photo_fallback(
+    tmp_path: Path,
+) -> None:
+    """Colored ink triggers 3-layer MRC; photo covers fall back without binarization."""
+    src_color = _create_flat_scanned_text_pdf(
+        tmp_path / "color_scan.pdf", with_color_heading=True
+    )
+    dst_color = tmp_path / "color_scan_mrc.pdf"
+
+    stats_color = compress_pdf(
+        src_color,
+        dst_color,
+        CompressionOptions(strategy="mrc", preset="balanced", grayscale=False),
+    )
+    assert stats_color.mrc_pages == 1
+    assert stats_color.output_bytes < stats_color.input_bytes
+
+    with pymupdf.open(dst_color) as odoc:
+        # 3-layer MRC uses /Mask on /ImFg so is_mrc_page detects it.
+        assert is_mrc_page(odoc, odoc[0]) is True
+        pix = odoc[0].get_pixmap(dpi=150, colorspace=pymupdf.csRGB, alpha=False)
+        ren = np.frombuffer(pix.samples, dtype=np.uint8).reshape(
+            pix.height, pix.width, 3
+        )
+        # Red heading in top strip retained strong positive R - B chroma.
+        top_strip = ren[15:80, :, :]
+        assert int(np.max(top_strip[:, :, 0].astype(int) - top_strip[:, :, 2])) > 110
+
+    # Photo cover page triggers continuous-tone fallback cleanly.
+    src_photo = _create_photo_cover_pdf(tmp_path / "cover.pdf")
+    dst_photo = tmp_path / "cover_mrc.pdf"
+    stats_photo = compress_pdf(
+        src_photo,
+        dst_photo,
+        CompressionOptions(strategy="mrc", preset="balanced"),
+    )
+    assert stats_photo.photo_fallback_pages == 1
+    assert stats_photo.output_bytes < stats_photo.input_bytes
+
+
+def test_existing_mrc_recompression_preserves_mask_and_shrinks_layers(
+    tmp_path: Path,
+) -> None:
+    """Existing MRC keeps 1-bit mask intact while downsampling bloated 300 DPI fg."""
+    src = _create_existing_mrc_pdf(tmp_path / "existing_mrc.pdf")
+    dst_mrc = tmp_path / "existing_mrc_comp.pdf"
+    dst_res = tmp_path / "existing_mrc_res.pdf"
+
+    with pymupdf.open(src) as sdoc:
+        assert classify_page(sdoc, sdoc[0]) == "mrc"
+        orig_mask_xrefs = {im[1] for im in sdoc[0].get_images(full=True) if im[1] > 0}
+        orig_mask_streams = {sdoc.xref_stream_raw(mx) for mx in orig_mask_xrefs}
+
+    stats_mrc = compress_pdf(
+        src,
+        dst_mrc,
+        CompressionOptions(strategy="mrc", preset="balanced"),
+    )
+    assert stats_mrc.mrc_recompressed_pages == 1
+    assert stats_mrc.output_bytes < stats_mrc.input_bytes * 0.45
+
+    with pymupdf.open(dst_mrc) as odoc:
+        assert is_mrc_page(odoc, odoc[0]) is True
+        assert "Existing MRC OCR Stream" in odoc[0].get_text("text")
+        new_mask_xrefs = {im[1] for im in odoc[0].get_images(full=True) if im[1] > 0}
+        new_mask_streams = {odoc.xref_stream_raw(mx) for mx in new_mask_xrefs}
+        # 1-bit mask stream bytes preserved untouched!
+        assert new_mask_streams == orig_mask_streams
+
+    # Resolution strategy flattens the existing MRC page to the chosen target DPI.
+    stats_res = compress_pdf(
+        src,
+        dst_res,
+        CompressionOptions(strategy="resolution", target_dpi=120),
+    )
+    assert stats_res.resolution_pages == 1
+    assert stats_res.output_bytes < stats_res.input_bytes
+    with pymupdf.open(dst_res) as rdoc:
+        assert is_mrc_page(rdoc, rdoc[0]) is False
+        assert "Existing MRC OCR Stream" in rdoc[0].get_text("text")
+
+
+def test_born_digital_vector_page_keeps_vector_text_and_downsamples_images(
+    tmp_path: Path,
+) -> None:
+    """Vector pages preserve native vector text and downsample oversized photos."""
+    src = _create_born_digital_vector_pdf(tmp_path / "vector.pdf")
+    dst = tmp_path / "vector_comp.pdf"
+
+    with pymupdf.open(src) as sdoc:
+        assert classify_page(sdoc, sdoc[0]) == "vector"
+        orig_img = sdoc.extract_image(sdoc[0].get_images()[0][0])
+        assert orig_img["width"] == 1200
+
+    stats = compress_pdf(
+        src,
+        dst,
+        CompressionOptions(strategy="mrc", preset="balanced"),
+    )
+    assert stats.vector_pages == 1
+    assert stats.output_bytes < stats.input_bytes * 0.5
+
+    with pymupdf.open(dst) as odoc:
+        opage = odoc[0]
+        assert classify_page(odoc, opage) == "vector"
+        assert "Native Vector Title" in opage.get_text("text")
+        # Visible native text traces (type != 3) remain untouched.
+        assert any(int(t.get("type", 3)) != 3 for t in opage.get_texttrace())
+        new_img = odoc.extract_image(opage.get_images()[0][0])
+        assert new_img["width"] < 600
+
+
+def test_resolution_codecs_universal_jpeg_and_never_inflate_grayscale_override(
+    tmp_path: Path,
+) -> None:
+    """Verify resolution codecs, universal JPEG, never-inflate, and grayscale."""
+    src = _create_flat_scanned_text_pdf(tmp_path / "res_src.pdf")
+    out_bw1 = tmp_path / "res_bw1.pdf"
+    out_gray4 = tmp_path / "res_gray4.pdf"
+    out_jpeg = tmp_path / "res_jpeg.pdf"
+
+    s_bw1 = compress_pdf(
+        src,
+        out_bw1,
+        CompressionOptions(
+            strategy="resolution", target_dpi=150, resolution_codec="bw1"
+        ),
+    )
+    s_gray4 = compress_pdf(
+        src,
+        out_gray4,
+        CompressionOptions(
+            strategy="resolution", target_dpi=150, resolution_codec="gray4"
+        ),
+    )
+    s_jpeg = compress_pdf(
+        src,
+        out_jpeg,
+        CompressionOptions(
+            strategy="mrc",
+            preset="balanced",
+            universal_jpeg=True,
+        ),
+    )
+
+    assert s_bw1.output_bytes < src.stat().st_size
+    assert s_gray4.output_bytes < src.stat().st_size
+    assert s_jpeg.output_bytes < src.stat().st_size
+    with pymupdf.open(out_jpeg) as jdoc:
+        filters = {
+            jdoc.xref_get_key(im[0], "Filter")[1]
+            for im in jdoc[0].get_images(full=True)
+        }
+        assert "/JPXDecode" not in filters
+
+    # Explicit grayscale overrides never-inflate on a tiny colored page.
+    tiny_color = tmp_path / "tiny_color.pdf"
+    doc = pymupdf.open()
+    p = doc.new_page(width=144, height=144)
+    arr = np.full((200, 200, 3), [220, 40, 40], dtype=np.uint8)
+    with io.BytesIO() as buf:
+        Image.fromarray(arr, mode="RGB").save(buf, format="JPEG", quality=30)
+        p.insert_image(p.rect, stream=buf.getvalue())
+    doc.save(tiny_color)
+    doc.close()
+
+    out_gray_forced = tmp_path / "tiny_gray.pdf"
+    compress_pdf(
+        tiny_color,
+        out_gray_forced,
+        CompressionOptions(
+            strategy="resolution",
+            target_dpi=100,
+            grayscale=True,
+            never_inflate=True,
+        ),
+    )
+    with pymupdf.open(out_gray_forced) as gdoc:
+        pix = gdoc[0].get_pixmap(dpi=72, colorspace=pymupdf.csRGB, alpha=False)
+        rgb = np.frombuffer(pix.samples, dtype=np.uint8).reshape(
+            pix.height, pix.width, 3
+        )
+        # Red channel no longer differs from blue channel -> grayscale honored.
+        assert int(np.max(np.abs(rgb[:, :, 0].astype(int) - rgb[:, :, 2]))) <= 3
+
+
+def test_multiprocessing_and_page_range_and_preview_mask_overlay(
+    tmp_path: Path,
+) -> None:
+    """Multi-page compression uses pool cleanly, respects page_range, and previews."""
+    src = _create_flat_scanned_text_pdf(tmp_path / "multi.pdf", pages=5)
+    dst = tmp_path / "multi_comp.pdf"
+
+    progress_seen: list[tuple[int, int]] = []
+    stats = compress_pdf(
+        src,
+        dst,
+        CompressionOptions(strategy="mrc", preset="smallest", page_range="1-4"),
+        progress_callback=lambda done, total: progress_seen.append((done, total)),
+    )
+
+    assert stats.total_pages == 5
+    assert stats.mrc_pages == 4
+    assert stats.skipped_pages == 1
+    assert len(progress_seen) == 5
+    assert progress_seen[-1] == (5, 5)
+    assert stats.output_bytes < stats.input_bytes
+
+    # Live preview with Show MRC Text Mask produces a visible crimson overlay diff.
+    prev_plain = preview_compress_page(
+        src, 0, CompressionOptions(strategy="mrc"), show_mask_overlay=False
+    )
+    prev_mask = preview_compress_page(
+        src, 0, CompressionOptions(strategy="mrc"), show_mask_overlay=True
+    )
+    assert prev_mask.has_mrc_mask is True
+    assert prev_plain.compressed_bytes > 0
+    assert not np.array_equal(prev_plain.preview_rgb, prev_mask.preview_rgb)
+
+
+def test_cli_compress_subcommand_and_enhance_backwards_compat(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``dark-pdf compress`` works end-to-end while ``dark-pdf <input>`` still works."""
+    src = _create_flat_scanned_text_pdf(tmp_path / "cli_book.pdf")
+    default_comp = tmp_path / "cli_book_compressed.pdf"
+    explicit_res = tmp_path / "cli_res.pdf"
+    legacy_enh = tmp_path / "cli_enh.pdf"
+
+    assert (
+        main(["compress", str(src), "--strategy", "mrc", "--preset", "balanced"]) == 0
+    )
+    out_text = capsys.readouterr().out
+    assert "Saved compressed PDF" in out_text
+    assert default_comp.is_file()
+    assert default_comp.stat().st_size < src.stat().st_size
+
+    assert (
+        main(
+            [
+                "compress",
+                str(src),
+                "-o",
+                str(explicit_res),
+                "--strategy",
+                "resolution",
+                "--dpi",
+                "120",
+                "--codec",
+                "bw1",
+            ]
+        )
+        == 0
+    )
+    assert explicit_res.is_file()
+    assert explicit_res.stat().st_size < src.stat().st_size
+
+    # Legacy enhance CLI remains 100% backwards-compatible.
+    assert main([str(src), "-o", str(legacy_enh), "--dpi", "120"]) == 0
+    assert legacy_enh.is_file()

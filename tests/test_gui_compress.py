@@ -1,0 +1,216 @@
+"""Offscreen pytest-qt tests for the Compress tab, WYSIWYG preview, and settings."""
+
+from __future__ import annotations
+
+import io
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pymupdf
+import pytest
+from PIL import Image
+from PySide6.QtCore import QSettings, Qt
+from PySide6.QtWidgets import QFileDialog
+from pytestqt.qtbot import QtBot
+
+from dark_pdf.compressor import (
+    CompressionOptions,
+    CompressionStats,
+)
+from dark_pdf.compressor import (
+    compress_pdf as real_compress_pdf,
+)
+from dark_pdf.gui.main_window import MainWindow
+from dark_pdf.pipeline import CancelCheck, ProgressCallback
+
+
+def _create_scanned_gui_pdf(path: Path, pages: int = 2) -> Path:
+    """Create a multi-page 300 DPI scanned text PDF with invisible OCR text."""
+    rng = np.random.default_rng(7)
+    doc = pymupdf.open()
+    for idx in range(pages):
+        img = rng.integers(228, 240, size=(900, 600, 3), dtype=np.uint8)
+        for y in range(100, 820, 60):
+            cv2.putText(
+                img,
+                f"GUI Compress Page {idx + 1} Line {y}",
+                (30, y),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                (18, 18, 18),
+                2,
+                cv2.LINE_AA,
+            )
+        with io.BytesIO() as buf:
+            Image.fromarray(img, mode="RGB").save(buf, format="JPEG", quality=92)
+            p = doc.new_page(width=144, height=216)
+            p.insert_image(p.rect, stream=buf.getvalue())
+        p.insert_text(
+            pymupdf.Point(10, 20),
+            f"GUI OCR Page {idx + 1}",
+            fontsize=8,
+            fontname="helv",
+            render_mode=3,
+        )
+    doc.save(path)
+    doc.close()
+    return path
+
+
+def test_compress_tab_live_preview_mask_overlay_and_ctrl_s_export(
+    qtbot: QtBot,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Switching to Compress tab updates preview, mask overlay, and Ctrl+S routing."""
+    src = _create_scanned_gui_pdf(tmp_path / "report.pdf", pages=2)
+    expected_default = tmp_path / "report_compressed.pdf"
+    chosen_out = tmp_path / "report_custom_comp.pdf"
+
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.show()
+
+    with qtbot.waitSignal(window.preview_updated, timeout=5000):
+        assert window.open_document(src)
+    assert window.mode_tabs.currentIndex() == 0
+    assert window.preview.enhanced_header_label.text().startswith("Enhanced")
+
+    # Switch to Compress tab -> live WYSIWYG compressed preview renders.
+    with qtbot.waitSignal(window.preview_updated, timeout=8000):
+        window.set_active_mode("compress")
+
+    assert window.active_mode == "compress"
+    assert window.mode_tabs.currentIndex() == 1
+    assert window.last_compressed_bytes is not None
+    assert window.last_compressed_bytes > 0
+    header_text = window.preview.enhanced_header_label.text()
+    assert header_text.startswith("Compressed (")
+    assert "%" in header_text
+    assert window.last_enhanced_rgb is not None
+    plain_preview = window.last_enhanced_rgb.copy()
+
+    # Enabling "Show MRC Text Mask" visibly overlays the 1-bit mask.
+    with qtbot.waitSignal(window.preview_updated, timeout=8000):
+        window.show_mrc_mask_checkbox.setChecked(True)
+    assert window.last_enhanced_rgb is not None
+    assert not np.array_equal(plain_preview, window.last_enhanced_rgb)
+
+    # Ctrl+S on Compress tab invokes Save As with <name>_compressed.pdf and compresses.
+    captured_suggested: list[str] = []
+
+    def fake_save(
+        _parent: object, _caption: str, dir_arg: str, _filter: str
+    ) -> tuple[str, str]:
+        captured_suggested.append(dir_arg)
+        return str(chosen_out), "PDF Files (*.pdf)"
+
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", fake_save)
+
+    with qtbot.waitSignal(window.compress_finished, timeout=15000) as blocker:
+        window.export_shortcut.activated.emit()
+
+    assert captured_suggested == [str(expected_default)]
+    stats = blocker.args[0]
+    assert isinstance(stats, CompressionStats)
+    assert stats.output_path == chosen_out.resolve()
+    assert stats.output_bytes < stats.input_bytes
+    assert "%" in window.statusBar().currentMessage()
+
+
+def test_compress_cancellation_cleans_up_temp_files(
+    qtbot: QtBot,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling a running compression aborts cleanly and leaves no temp file."""
+    src = _create_scanned_gui_pdf(tmp_path / "cancel_comp.pdf", pages=3)
+    out_dir = tmp_path / "out"
+    dst = out_dir / "aborted_comp.pdf"
+
+    def slow_compress(
+        input_path: Path | str,
+        output_path: Path | str,
+        options: CompressionOptions | None = None,
+        *,
+        password: str | None = None,
+        progress_callback: ProgressCallback | None = None,
+        is_cancelled: CancelCheck | None = None,
+    ) -> CompressionStats:
+        def wrapped(done: int, total: int) -> None:
+            if progress_callback is not None:
+                progress_callback(done, total)
+            time.sleep(0.15)
+
+        return real_compress_pdf(
+            input_path,
+            output_path,
+            options,
+            password=password,
+            progress_callback=wrapped,
+            is_cancelled=is_cancelled,
+        )
+
+    monkeypatch.setattr("dark_pdf.gui.workers.compress_pdf", slow_compress)
+
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.show()
+
+    with qtbot.waitSignal(window.preview_updated, timeout=5000):
+        assert window.open_document(src)
+    with qtbot.waitSignal(window.preview_updated, timeout=8000):
+        window.set_active_mode("compress")
+
+    def cancel_after_first(done: int, _total: int) -> None:
+        if done == 1:
+            qtbot.mouseClick(window.cancel_compress_button, Qt.MouseButton.LeftButton)
+
+    window.compress_progress.connect(cancel_after_first)
+
+    with qtbot.waitSignal(window.compress_cancelled, timeout=15000):
+        assert window.start_compress(dst)
+
+    assert not window.is_compressing
+    assert window.compress_button.isEnabled()
+    assert not dst.exists()
+    assert list(out_dir.glob("*.tmp.pdf")) == []
+
+
+def test_compress_settings_persist_across_sessions(
+    qtbot: QtBot,
+    tmp_path: Path,
+) -> None:
+    """Compress tab settings and active tab persist cleanly via QSettings."""
+    ini_path = tmp_path / "compress_settings.ini"
+
+    s1 = QSettings(str(ini_path), QSettings.Format.IniFormat)
+    w1 = MainWindow(settings=s1)
+    qtbot.addWidget(w1)
+    w1.show()
+
+    w1.set_active_mode("compress")
+    w1.set_selected_compress_strategy("resolution")
+    w1.apply_compress_preset("sharp-text")
+    w1.compress_grayscale_checkbox.setChecked(True)
+    w1.compress_universal_jpeg_checkbox.setChecked(True)
+    w1.show_mrc_mask_checkbox.setChecked(True)
+    w1.close()
+
+    s2 = QSettings(str(ini_path), QSettings.Format.IniFormat)
+    w2 = MainWindow(settings=s2)
+    qtbot.addWidget(w2)
+    w2.show()
+
+    assert w2.active_mode == "compress"
+    opts = w2.current_compress_options()
+    assert opts.strategy == "resolution"
+    assert opts.preset == "sharp-text"
+    assert opts.grayscale is True
+    assert opts.universal_jpeg is True
+    assert w2.show_mrc_mask_checkbox.isChecked() is True
+    assert w2.resolution_options_group.isVisible() is True
+    assert w2.mrc_options_group.isVisible() is False
+    w2.close()
