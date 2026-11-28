@@ -808,3 +808,44 @@ def test_mrc_keeps_original_format_when_mrc_would_exceed_original_size(
     )
     assert stats_multi.mrc_pages == 4
     assert stats_multi.skipped_pages == 1
+
+
+def test_forward_internal_goto_links_succeed_in_enhance_and_compress(
+    tmp_path: Path,
+) -> None:
+    """Forward LINK_GOTO links (page 1 -> page 5) survive enhance and compress."""
+    from dark_pdf.pipeline import ExportOptions, enhance_pdf
+
+    src = _create_flat_scanned_text_pdf(tmp_path / "forward_links.pdf", pages=5)
+    # Add a forward internal LINK_GOTO on page 1 pointing to page 5 (index 4).
+    with pymupdf.open(src) as doc:
+        doc[0].insert_link(
+            {
+                "kind": pymupdf.LINK_GOTO,
+                "from": pymupdf.Rect(20, 60, 140, 90),
+                "page": 4,
+            }
+        )
+        doc.saveIncr()
+
+    out_comp = tmp_path / "forward_links_comp.pdf"
+    compress_pdf(src, out_comp, CompressionOptions(strategy="mrc", preset="balanced"))
+    with pymupdf.open(out_comp) as cdoc:
+        assert len(cdoc) == 5
+        gotos = [
+            lk.get("page")
+            for lk in cdoc[0].get_links()
+            if lk.get("kind") == pymupdf.LINK_GOTO
+        ]
+        assert 4 in gotos
+
+    out_enh = tmp_path / "forward_links_enh.pdf"
+    enhance_pdf(src, out_enh, ExportOptions(dpi=120))
+    with pymupdf.open(out_enh) as edoc:
+        assert len(edoc) == 5
+        gotos_e = [
+            lk.get("page")
+            for lk in edoc[0].get_links()
+            if lk.get("kind") == pymupdf.LINK_GOTO
+        ]
+        assert 4 in gotos_e

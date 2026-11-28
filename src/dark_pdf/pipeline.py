@@ -488,11 +488,26 @@ def _copy_invisible_text_layer(
 
 
 def _copy_page_links(src_page: pymupdf.Page, dst_page: pymupdf.Page) -> None:
-    """Copy internal and external hyperlinks from ``src_page`` to ``dst_page``."""
+    """Copy internal and external hyperlinks from ``src_page`` to ``dst_page``.
+
+    Skips malformed internal ``LINK_GOTO`` targets whose destination page falls
+    outside the destination document bounds.
+    """
+    dst_doc = dst_page.parent
+    dst_page_count = len(dst_doc) if dst_doc is not None else 0
     links: list[dict[str, Any]] = src_page.get_links()
     for link in links:
+        if link.get("kind") == pymupdf.LINK_GOTO:
+            target_page = link.get("page")
+            if not isinstance(target_page, int) or not (
+                0 <= target_page < dst_page_count
+            ):
+                continue
         link_copy = {k: v for k, v in link.items() if k not in {"xref", "id"}}
-        dst_page.insert_link(link_copy)
+        try:
+            dst_page.insert_link(link_copy)
+        except (ValueError, RuntimeError):
+            continue
 
 
 def _decode_xref_rgb(doc: pymupdf.Document, xref: int) -> RGBImage:
@@ -867,6 +882,7 @@ def enhance_pdf(
         try:
             with pymupdf.open() as out_doc:
                 pending_mrc_batch: list[tuple[int, list[_MrcLayerJob]]] = []
+                rebuilt_page_indices: list[int] = []
 
                 for page_idx in range(total_pages):
                     _check_cancelled(is_cancelled)
@@ -948,7 +964,7 @@ def enhance_pdf(
                         if rotation:
                             new_page.set_rotation(rotation)
                         _copy_invisible_text_layer(src_page, new_page, font=shared_font)
-                        _copy_page_links(src_page, new_page)
+                        rebuilt_page_indices.append(page_idx)
 
                     if (page_idx + 1) % _STORE_SHRINK_INTERVAL == 0:
                         pymupdf.TOOLS.store_shrink(100)
@@ -961,6 +977,10 @@ def enhance_pdf(
                     pending_mrc_batch.clear()
 
                 _check_cancelled(is_cancelled)
+
+                # Copy links after all pages exist so forward LINK_GOTO targets resolve.
+                for rebuilt_idx in rebuilt_page_indices:
+                    _copy_page_links(src_doc[rebuilt_idx], out_doc[rebuilt_idx])
 
                 metadata = src_doc.metadata
                 if metadata:

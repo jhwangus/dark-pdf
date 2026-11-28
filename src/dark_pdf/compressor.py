@@ -1193,6 +1193,7 @@ def compress_pdf(
 
         # Pending parallel tasks (each entry tagged by task kind so ordering is exact).
         pending: list[tuple[int, str, Any]] = []
+        rebuilt_page_indices: list[int] = []
 
         def _flush_pending(out_doc: pymupdf.Document) -> None:
             nonlocal mrc_pages, mrc_recompressed_pages, resolution_pages
@@ -1219,7 +1220,7 @@ def compress_pdf(
                             rotation=int(src_page.rotation),
                         )
                         _copy_invisible_text_layer(src_page, new_page, font=shared_font)
-                        _copy_page_links(src_page, new_page)
+                        rebuilt_page_indices.append(page_idx)
                         if encoded.is_photo_fallback:
                             photo_fallback_pages += 1
                         else:
@@ -1247,7 +1248,7 @@ def compress_pdf(
                             rotation=int(src_page.rotation),
                         )
                         _copy_invisible_text_layer(src_page, new_page, font=shared_font)
-                        _copy_page_links(src_page, new_page)
+                        rebuilt_page_indices.append(page_idx)
                         resolution_pages += 1
                     else:
                         out_doc.insert_pdf(
@@ -1337,6 +1338,10 @@ def compress_pdf(
                     if page_kind == "mrc" and opts.strategy == "mrc":
                         layer_dpi = _resolve_existing_mrc_layer_dpi(opts)
                         if executor is not None:
+                            # Flush deferred flat pages before inserting so page order
+                            # in out_doc stays strictly sequential.
+                            if any(kind != "existing_mrc" for _, kind, _ in pending):
+                                _flush_pending(out_doc)
                             out_doc.insert_pdf(
                                 src_doc, from_page=page_idx, to_page=page_idx
                             )
@@ -1460,7 +1465,7 @@ def compress_pdf(
                                 _copy_invisible_text_layer(
                                     src_page, new_page, font=shared_font
                                 )
-                                _copy_page_links(src_page, new_page)
+                                rebuilt_page_indices.append(page_idx)
                                 if encoded.is_photo_fallback:
                                     photo_fallback_pages += 1
                                 else:
@@ -1505,7 +1510,7 @@ def compress_pdf(
                                 _copy_invisible_text_layer(
                                     src_page, new_page, font=shared_font
                                 )
-                                _copy_page_links(src_page, new_page)
+                                rebuilt_page_indices.append(page_idx)
                                 resolution_pages += 1
                             else:
                                 out_doc.insert_pdf(
@@ -1523,6 +1528,10 @@ def compress_pdf(
 
                 _flush_pending(out_doc)
                 _check_cancelled(is_cancelled)
+
+                # Copy links after all pages exist so forward LINK_GOTO targets resolve.
+                for rebuilt_idx in rebuilt_page_indices:
+                    _copy_page_links(src_doc[rebuilt_idx], out_doc[rebuilt_idx])
 
                 metadata = src_doc.metadata
                 if metadata:
