@@ -74,12 +74,12 @@ def test_open_document_renders_side_by_side_and_navigates_pages(
     assert window.page_count == 2
     assert window.current_page_index == 0
     assert window.page_count_label.text() == "/ 2"
-    assert window.preview.page_header_label.text() == "Page 1 of 2"
-    assert window.preview.page_header_label.isVisible() is True
     assert window.preview.original_view.has_pixmap()
     assert window.preview.enhanced_view.has_pixmap()
+    assert not window.prev_10_button.isEnabled()
     assert not window.prev_button.isEnabled()
     assert window.next_button.isEnabled()
+    assert window.next_10_button.isEnabled()
 
     page1_enhanced = window.last_enhanced_rgb
     assert page1_enhanced is not None
@@ -90,9 +90,10 @@ def test_open_document_renders_side_by_side_and_navigates_pages(
 
     assert window.current_page_index == 1
     assert window.page_spinbox.value() == 2
-    assert window.preview.page_header_label.text() == "Page 2 of 2"
+    assert window.prev_10_button.isEnabled()
     assert window.prev_button.isEnabled()
     assert not window.next_button.isEnabled()
+    assert not window.next_10_button.isEnabled()
     assert window.last_enhanced_rgb is not None
     assert not np.array_equal(page1_enhanced, window.last_enhanced_rgb)
 
@@ -101,7 +102,6 @@ def test_open_document_renders_side_by_side_and_navigates_pages(
         window.page_spinbox.setValue(1)
 
     assert window.current_page_index == 0
-    assert window.preview.page_header_label.text() == "Page 1 of 2"
 
 
 def test_drag_and_drop_opens_pdf(qtbot: QtBot, tmp_path: Path) -> None:
@@ -291,3 +291,56 @@ def test_dpi_headers_dropdown_options_and_low_dpi_preview(
     assert window.preview.original_header_label.text() == "Original (Vector)"
     assert window.preview.enhanced_header_label.text().startswith("Enhanced (200 DPI, ")
     assert "Vector" in window.dpi_combo.itemText(0)
+
+
+def test_prev_10_and_next_10_navigation_clamps_to_document_bounds(
+    qtbot: QtBot,
+    tmp_path: Path,
+) -> None:
+    """Prev 10 and Next 10 jump by 10 pages and clamp cleanly to [1, page_count]."""
+    src = tmp_path / "fifteen_pages.pdf"
+    doc = pymupdf.open()
+    for idx in range(15):
+        page = doc.new_page(width=200, height=260)
+        page.insert_text(pymupdf.Point(20, 60), f"Page {idx + 1}", fontsize=14)
+    doc.save(src)
+    doc.close()
+
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.show()
+
+    with qtbot.waitSignal(window.preview_updated, timeout=5000):
+        assert window.open_document(src)
+
+    assert window.page_spinbox.value() == 1
+    assert not window.prev_10_button.isEnabled()
+    assert window.next_10_button.isEnabled()
+
+    # 1 -> 11
+    with qtbot.waitSignal(window.preview_updated, timeout=5000):
+        qtbot.mouseClick(window.next_10_button, Qt.MouseButton.LeftButton)
+    assert window.page_spinbox.value() == 11
+    assert window.prev_10_button.isEnabled()
+    assert window.next_10_button.isEnabled()
+
+    # 11 -> clamped to 15 (last page)
+    with qtbot.waitSignal(window.preview_updated, timeout=5000):
+        qtbot.mouseClick(window.next_10_button, Qt.MouseButton.LeftButton)
+    assert window.page_spinbox.value() == 15
+    assert not window.next_10_button.isEnabled()
+    assert not window.next_button.isEnabled()
+
+    # 15 -> 5
+    with qtbot.waitSignal(window.preview_updated, timeout=5000):
+        qtbot.mouseClick(window.prev_10_button, Qt.MouseButton.LeftButton)
+    assert window.page_spinbox.value() == 5
+    assert window.prev_10_button.isEnabled()
+    assert window.next_10_button.isEnabled()
+
+    # 5 -> clamped to 1 (first page)
+    with qtbot.waitSignal(window.preview_updated, timeout=5000):
+        qtbot.mouseClick(window.prev_10_button, Qt.MouseButton.LeftButton)
+    assert window.page_spinbox.value() == 1
+    assert not window.prev_10_button.isEnabled()
+    assert not window.prev_button.isEnabled()

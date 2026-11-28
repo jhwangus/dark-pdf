@@ -365,6 +365,11 @@ class MainWindow(QMainWindow):
         self.file_label.setStyleSheet("font-weight: 600;")
         top_bar.addWidget(self.file_label, stretch=1)
 
+        self.prev_10_button = QPushButton("Prev 10", self)
+        self.prev_10_button.setToolTip("Previous 10 pages")
+        self.prev_10_button.clicked.connect(self._on_prev_10_pages)
+        top_bar.addWidget(self.prev_10_button)
+
         self.prev_button = QPushButton("Prev", self)
         self.prev_button.setToolTip("Previous page (Left)")
         self.prev_button.clicked.connect(self._on_prev_page)
@@ -384,6 +389,11 @@ class MainWindow(QMainWindow):
         self.next_button.setToolTip("Next page (Right)")
         self.next_button.clicked.connect(self._on_next_page)
         top_bar.addWidget(self.next_button)
+
+        self.next_10_button = QPushButton("Next 10", self)
+        self.next_10_button.setToolTip("Next 10 pages")
+        self.next_10_button.clicked.connect(self._on_next_10_pages)
+        top_bar.addWidget(self.next_10_button)
 
         self.zoom_out_button = QPushButton("-", self)
         self.zoom_out_button.setFixedWidth(32)
@@ -1693,7 +1703,6 @@ class MainWindow(QMainWindow):
         self._last_compress_detail = ""
         rgb = render_page_rgb(page, dpi=_PREVIEW_DPI)
         self._current_original_rgb = rgb
-        self.preview.set_page_number(self._current_page_index + 1, len(self._doc))
         self.preview.set_original_image(rgb, reset_view=reset_view)
         self._update_dpi_display()
         self.statusBar().showMessage(
@@ -1842,10 +1851,16 @@ class MainWindow(QMainWindow):
         self.open_button.setEnabled(not busy)
         self.page_spinbox.setEnabled(has_doc and not busy)
         self.page_count_label.setText(f"/ {total}")
+        self.prev_10_button.setEnabled(
+            has_doc and not busy and self._current_page_index > 0
+        )
         self.prev_button.setEnabled(
             has_doc and not busy and self._current_page_index > 0
         )
         self.next_button.setEnabled(
+            has_doc and not busy and self._current_page_index < total - 1
+        )
+        self.next_10_button.setEnabled(
             has_doc and not busy and self._current_page_index < total - 1
         )
         self.zoom_in_button.setEnabled(has_doc)
@@ -1933,11 +1948,19 @@ class MainWindow(QMainWindow):
         if file_path:
             self.open_document(Path(file_path))
 
+    def _on_prev_10_pages(self) -> None:
+        current_page = self._current_page_index + 1
+        self.go_to_page(max(1, current_page - 10))
+
     def _on_prev_page(self) -> None:
         self.go_to_page(self._current_page_index)
 
     def _on_next_page(self) -> None:
         self.go_to_page(self._current_page_index + 2)
+
+    def _on_next_10_pages(self) -> None:
+        current_page = self._current_page_index + 1
+        self.go_to_page(min(self.page_count, current_page + 10))
 
     def _on_page_spinbox_changed(self, value: int) -> None:
         self.go_to_page(value)

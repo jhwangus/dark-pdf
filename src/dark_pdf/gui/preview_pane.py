@@ -226,13 +226,6 @@ class SideBySidePreview(QWidget):
         self._splitter.setStretchFactor(0, 1)
         self._splitter.setStretchFactor(1, 1)
 
-        self.page_header_label = QLabel("", self)
-        self.page_header_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.page_header_label.setStyleSheet(
-            "font-weight: 700; font-size: 12px; padding: 2px 6px;"
-        )
-        self.page_header_label.hide()
-
         self._empty_label = QLabel(
             "Open a PDF or drag and drop a .pdf file here to preview.",
             self,
@@ -243,10 +236,8 @@ class SideBySidePreview(QWidget):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(2)
-        layout.addWidget(self.page_header_label)
         layout.addWidget(self._empty_label)
-        layout.addWidget(self._splitter, stretch=1)
+        layout.addWidget(self._splitter)
         self._splitter.hide()
 
         self.original_view.view_changed.connect(self._sync_from_original)
@@ -369,17 +360,10 @@ class SideBySidePreview(QWidget):
         if not reset_view and self.original_view.has_pixmap():
             self.enhanced_view.sync_from(self.original_view)
 
-    def set_page_number(self, page_number: int, total_pages: int) -> None:
-        """Display the active 1-based page number directly above the preview panes."""
-        self.page_header_label.setText(f"Page {page_number} of {total_pages}")
-        self.page_header_label.show()
-
     def clear(self) -> None:
         """Clear both panes and restore the empty-state prompt."""
         self.original_view.clear_pixmap()
         self.enhanced_view.clear_pixmap()
-        self.page_header_label.setText("")
-        self.page_header_label.hide()
         self.original_header_label.setText("Original")
         self.enhanced_header_label.setText("Enhanced")
         self._splitter.hide()
