@@ -117,6 +117,32 @@ def _build_minimal_pptx(path: Path, lines: Sequence[str]) -> None:
         zf.writestr("ppt/slides/slide1.xml", slide_xml.encode("utf-8"))
 
 
+DEFAULT_BENCHMARK_QUERY = "oasys OR GDS OR Apple NOT html NOT exe"
+
+
+def _extract_seed_terms(query: str) -> tuple[list[str], list[str]]:
+    """Extract positive and excluded terms from ``query`` for sample generation."""
+    positives: list[str] = []
+    excluded: list[str] = []
+    tokens = query.replace('"', "").split()
+    expect_not = False
+    for tok in tokens:
+        if tok == "NOT":
+            expect_not = True
+        elif tok in ("OR", "AND"):
+            continue
+        elif expect_not:
+            excluded.append(tok)
+            expect_not = False
+        else:
+            positives.append(tok)
+    if not positives:
+        positives = ["oasys", "GDS", "Apple"]
+    if not excluded:
+        excluded = ["html", "exe"]
+    return positives, excluded
+
+
 def generate_sample_corpus(
     root_dir: Path,
     *,
@@ -126,19 +152,20 @@ def generate_sample_corpus(
     """Create a realistic mixed-format corpus and matching working list TSV.
 
     Produces plain UTF-8 text, UTF-16 LE text, ``.docx``, ``.xlsx``, ``.pptx``,
-    FlateDecode ``.pdf``, and binary ``.png``/``.bin`` files with ~15% hits
-    (both filename and content hits).
+    FlateDecode ``.pdf``, excluded ``.html``/``.exe`` distractors (that also
+    contain positive terms), and binary ``.bin`` noise files.
 
     Args:
         root_dir: Empty or temporary directory to populate.
         num_files: Total number of files to generate.
-        query: Search string seeded into hit files.
+        query: Search query whose positive/excluded terms seed hit & distractor files.
 
     Returns:
         Path to the generated ``working-list-sample.txt`` TSV file.
     """
     docs_dir = root_dir / "corpus"
     docs_dir.mkdir(parents=True, exist_ok=True)
+    positives, excluded = _extract_seed_terms(query)
     filler = (
         "Operational log line for routine disk indexing and archival verification. "
         "No matching keywords appear in this filler paragraph.\n"
@@ -150,13 +177,15 @@ def generate_sample_corpus(
     for i in range(num_files):
         subdir = docs_dir / f"bucket_{i % 10:02d}"
         subdir.mkdir(exist_ok=True)
-        is_hit = (i % 7) == 0
-        kind = i % 8
+        pos_term = positives[i % len(positives)]
+        ex_term = excluded[i % len(excluded)]
+        is_hit = (i % 6) == 0
+        kind = i % 10
 
         if kind == 0:
             # Filename match (plain text)
             stem = (
-                f"report_{query.replace(' ', '_')}_{i:04d}"
+                f"report_{pos_term.replace(' ', '_')}_{i:04d}"
                 if is_hit
                 else f"notes_{i:04d}"
             )
@@ -165,13 +194,15 @@ def generate_sample_corpus(
         elif kind == 1:
             # Plain UTF-8 text content
             file_path = subdir / f"log_{i:04d}.txt"
-            body = f"{filler}\nSummary entry: {query} approved.\n" if is_hit else filler
+            body = (
+                f"{filler}\nSummary entry: {pos_term} approved.\n" if is_hit else filler
+            )
             file_path.write_text(body, encoding="utf-8")
         elif kind == 2:
             # UTF-16 LE with BOM (common on Windows)
             file_path = subdir / f"win_log_{i:04d}.txt"
             body = (
-                f"Windows log\nTarget item: {query}\n{filler[:400]}"
+                f"Windows log\nTarget item: {pos_term}\n{filler[:400]}"
                 if is_hit
                 else filler[:400]
             )
@@ -180,7 +211,7 @@ def generate_sample_corpus(
             # DOCX
             file_path = subdir / f"memo_{i:04d}.docx"
             paras = (
-                ["Project Memo", f"Action item regarding {query} review."]
+                ["Project Memo", f"Action item regarding {pos_term} review."]
                 if is_hit
                 else [
                     "Project Memo",
@@ -192,7 +223,7 @@ def generate_sample_corpus(
             # XLSX
             file_path = subdir / f"sheet_{i:04d}.xlsx"
             cells = (
-                ["Department", f"FY2026 {query} sheet", "42000"]
+                ["Department", f"FY2026 {pos_term} sheet", "42000"]
                 if is_hit
                 else ["Department", "Inventory count", "1050"]
             )
@@ -201,7 +232,7 @@ def generate_sample_corpus(
             # PPTX
             file_path = subdir / f"deck_{i:04d}.pptx"
             slides = (
-                ["Executive Deck", f"Agenda: {query} forecast"]
+                ["Executive Deck", f"Agenda: {pos_term} forecast"]
                 if is_hit
                 else ["Executive Deck", "Quarterly engineering milestones"]
             )
@@ -210,11 +241,29 @@ def generate_sample_corpus(
             # FlateDecode PDF
             file_path = subdir / f"doc_{i:04d}.pdf"
             pdf_text = (
-                f"Confidential {query} summary"
+                f"Confidential {pos_term} summary"
                 if is_hit
                 else "General archive document"
             )
             file_path.write_bytes(_build_minimal_pdf(pdf_text, compress=True))
+        elif kind == 7:
+            # Excluded HTML distractor containing a positive term
+            file_path = subdir / f"{pos_term}_page_{i:04d}.html"
+            file_path.write_text(
+                f"<html><body><p>{pos_term} web export</p></body></html>",
+                encoding="utf-8",
+            )
+        elif kind == 8:
+            # Excluded EXE distractor (filename has positive term) or content exclusion
+            if i % 2 == 0:
+                file_path = subdir / f"{pos_term}_installer_{i:04d}.exe"
+                file_path.write_bytes(b"MZ\x00\x00FAKE_PE_BINARY" * 128)
+            else:
+                file_path = subdir / f"mixed_note_{i:04d}.txt"
+                file_path.write_text(
+                    f"{filler}\nContains {pos_term} and also mentions {ex_term}.\n",
+                    encoding="utf-8",
+                )
         else:
             # Binary noise (should be skipped quickly)
             file_path = subdir / f"asset_{i:04d}.bin"
@@ -427,8 +476,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--query",
-        default="quarterly budget",
-        help='Search query to benchmark (default: "quarterly budget").',
+        default=DEFAULT_BENCHMARK_QUERY,
+        help=f'Search query to benchmark (default: "{DEFAULT_BENCHMARK_QUERY}").',
     )
     parser.add_argument(
         "--workers",

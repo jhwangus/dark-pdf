@@ -11,7 +11,7 @@
     FlateDecode streams).
 
 .EXAMPLE
-    powershell -ExecutionPolicy Bypass -File disk-tools\Search-WorkingList.ps1 working-list.txt "budget"
+    powershell -ExecutionPolicy Bypass -File disk-tools\Search-WorkingList.ps1 working-list.txt "oasys OR GDS OR Apple NOT html NOT exe"
     powershell -ExecutionPolicy Bypass -File disk-tools\Search-WorkingList.ps1 working-list.txt "invoice" -OutputPath hits.txt -ThrottleLimit 4
 #>
 
@@ -28,6 +28,7 @@ param(
 
     [switch]$CaseSensitive,
     [switch]$Regex,
+    [switch]$Literal,
     [switch]$MatchFullPath,
     [double]$MaxSizeMB = 50.0,
     [int]$ThrottleLimit = 1,
@@ -78,6 +79,7 @@ $WorkerChunkScript = {
         [string]$QueryStr,
         [bool]$IsCaseSensitive,
         [bool]$IsRegex,
+        [bool]$IsLiteral,
         [bool]$IsMatchFullPath,
         [long]$MaxBytes
     )
@@ -118,13 +120,132 @@ $WorkerChunkScript = {
         [System.StringComparison]::OrdinalIgnoreCase
     }
 
+    $positiveTerms = [System.Collections.Generic.List[string]]::new()
+    $positiveGroups = [System.Collections.Generic.List[int[]]]::new()
+    $excludedTerms = [System.Collections.Generic.List[string]]::new()
+
     if ($IsRegex) {
         $opts = [System.Text.RegularExpressions.RegexOptions]::Compiled
         if (-not $IsCaseSensitive) {
             $opts = $opts -bor [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
         }
         $compiledRegex = [System.Text.RegularExpressions.Regex]::new($QueryStr, $opts)
+        $positiveTerms.Add($QueryStr)
+        $positiveGroups.Add([int[]]@(0))
+    } elseif ($IsLiteral) {
+        if (-not [string]::IsNullOrEmpty($QueryStr)) {
+            $positiveTerms.Add($QueryStr)
+            $positiveGroups.Add([int[]]@(0))
+        }
+    } else {
+        # Tokenize Boolean query (uppercase OR, AND, NOT + quoted phrases)
+        $tokens = [System.Collections.Generic.List[psobject]]::new()
+        $qLen = $QueryStr.Length
+        $qi = 0
+        while ($qi -lt $qLen) {
+            while ($qi -lt $qLen -and [char]::IsWhiteSpace($QueryStr[$qi])) { $qi++ }
+            if ($qi -ge $qLen) { break }
+            if ($QueryStr[$qi] -eq '"') {
+                $qi++
+                $qStart = $qi
+                while ($qi -lt $qLen -and $QueryStr[$qi] -ne '"') { $qi++ }
+                $quoted = $QueryStr.Substring($qStart, $qi - $qStart)
+                if ($qi -lt $qLen -and $QueryStr[$qi] -eq '"') { $qi++ }
+                if ($quoted.Length -gt 0) {
+                    $tokens.Add([pscustomobject]@{ Text = $quoted; Quoted = $true })
+                }
+            } else {
+                $qStart = $qi
+                while ($qi -lt $qLen -and -not [char]::IsWhiteSpace($QueryStr[$qi]) -and $QueryStr[$qi] -ne '"') { $qi++ }
+                $tokens.Add([pscustomobject]@{ Text = $QueryStr.Substring($qStart, $qi - $qStart); Quoted = $false })
+            }
+        }
+
+        $hasOp = $false
+        foreach ($tk in $tokens) {
+            if (-not $tk.Quoted -and ($tk.Text -ceq 'OR' -or $tk.Text -ceq 'AND' -or $tk.Text -ceq 'NOT')) {
+                $hasOp = $true
+                break
+            }
+        }
+
+        $rawGroups = [System.Collections.Generic.List[System.Collections.Generic.List[string]]]::new()
+        if ($tokens.Count -gt 0 -and -not $hasOp) {
+            $g = [System.Collections.Generic.List[string]]::new()
+            if ($tokens.Count -eq 1 -and $tokens[0].Quoted) {
+                $g.Add([string]$tokens[0].Text)
+            } else {
+                $g.Add($QueryStr)
+            }
+            $rawGroups.Add($g)
+        } elseif ($hasOp) {
+            $curGroup = [System.Collections.Generic.List[string]]::new()
+            $phraseBuf = [System.Collections.Generic.List[string]]::new()
+            $expectNot = $false
+
+            for ($tIdx = 0; $tIdx -lt $tokens.Count; $tIdx++) {
+                $tk = $tokens[$tIdx]
+                if (-not $tk.Quoted -and $tk.Text -ceq 'NOT') {
+                    if ($phraseBuf.Count -gt 0) {
+                        $curGroup.Add(($phraseBuf -join ' '))
+                        $phraseBuf.Clear()
+                    }
+                    $expectNot = $true
+                } elseif (-not $tk.Quoted -and $tk.Text -ceq 'OR') {
+                    if ($phraseBuf.Count -gt 0) {
+                        $curGroup.Add(($phraseBuf -join ' '))
+                        $phraseBuf.Clear()
+                    }
+                    $nextIsNot = (($tIdx + 1) -lt $tokens.Count -and -not $tokens[$tIdx + 1].Quoted -and $tokens[$tIdx + 1].Text -ceq 'NOT')
+                    if (-not $nextIsNot) {
+                        if ($curGroup.Count -gt 0) {
+                            $rawGroups.Add($curGroup)
+                            $curGroup = [System.Collections.Generic.List[string]]::new()
+                        }
+                        $expectNot = $false
+                    }
+                } elseif (-not $tk.Quoted -and $tk.Text -ceq 'AND') {
+                    if ($phraseBuf.Count -gt 0) {
+                        $curGroup.Add(($phraseBuf -join ' '))
+                        $phraseBuf.Clear()
+                    }
+                    $expectNot = $false
+                } elseif ($expectNot) {
+                    $excludedTerms.Add([string]$tk.Text)
+                    $expectNot = $false
+                } else {
+                    $phraseBuf.Add([string]$tk.Text)
+                }
+            }
+            if ($phraseBuf.Count -gt 0) {
+                $curGroup.Add(($phraseBuf -join ' '))
+                $phraseBuf.Clear()
+            }
+            if ($curGroup.Count -gt 0) {
+                $rawGroups.Add($curGroup)
+            }
+        }
+
+        $termMapComparer = if ($IsCaseSensitive) { [System.StringComparer]::Ordinal } else { [System.StringComparer]::OrdinalIgnoreCase }
+        $termMap = [System.Collections.Generic.Dictionary[string, int]]::new($termMapComparer)
+        foreach ($rg in $rawGroups) {
+            $idxArr = New-Object int[] $rg.Count
+            for ($gi = 0; $gi -lt $rg.Count; $gi++) {
+                $tStr = $rg[$gi]
+                $foundIdx = 0
+                if (-not $termMap.TryGetValue($tStr, [ref]$foundIdx)) {
+                    $foundIdx = $positiveTerms.Count
+                    $positiveTerms.Add($tStr)
+                    $termMap.Add($tStr, $foundIdx)
+                }
+                $idxArr[$gi] = $foundIdx
+            }
+            $positiveGroups.Add($idxArr)
+        }
     }
+
+    $hasExclusions = ($excludedTerms.Count -gt 0)
+    $hasPositives = ($positiveGroups.Count -gt 0)
 
     $utf8Strict = [System.Text.UTF8Encoding]::new($false, $true)
     $utf8Replace = [System.Text.UTF8Encoding]::new($false, $false)
@@ -143,13 +264,47 @@ $WorkerChunkScript = {
     )
     $pdfImageFilters = @('/DCTDecode', '/JPXDecode', '/CCITTFaxDecode', '/JBIG2Decode')
 
-    function Test-TextMatch {
+    function Test-AnyExcluded {
         param([string]$Text)
-        if ([string]::IsNullOrEmpty($Text)) { return $false }
-        if ($null -ne $compiledRegex) {
-            return $compiledRegex.IsMatch($Text)
+        if (-not $hasExclusions -or [string]::IsNullOrEmpty($Text)) { return $false }
+        foreach ($exTerm in $excludedTerms) {
+            if ($Text.IndexOf($exTerm, $strComparison) -ge 0) {
+                return $true
+            }
         }
-        return ($Text.IndexOf($QueryStr, $strComparison) -ge 0)
+        return $false
+    }
+
+    function Update-PositiveHits {
+        param([string]$Text, [bool[]]$Hits)
+        if ([string]::IsNullOrEmpty($Text) -or $positiveTerms.Count -eq 0) { return }
+        if ($null -ne $compiledRegex) {
+            if (-not $Hits[0] -and $compiledRegex.IsMatch($Text)) {
+                $Hits[0] = $true
+            }
+            return
+        }
+        for ($pi = 0; $pi -lt $positiveTerms.Count; $pi++) {
+            if (-not $Hits[$pi] -and $Text.IndexOf($positiveTerms[$pi], $strComparison) -ge 0) {
+                $Hits[$pi] = $true
+            }
+        }
+    }
+
+    function Test-PositiveSatisfied {
+        param([bool[]]$Hits)
+        if (-not $hasPositives) { return $true }
+        foreach ($grp in $positiveGroups) {
+            $allHit = $true
+            foreach ($idx in $grp) {
+                if (-not $Hits[$idx]) {
+                    $allHit = $false
+                    break
+                }
+            }
+            if ($allHit) { return $true }
+        }
+        return $false
     }
 
     function ConvertTo-ExtendedPath {
@@ -228,7 +383,7 @@ $WorkerChunkScript = {
     }
 
     function Search-OfficeArchive {
-        param([string]$OpenPath, [string]$Ext)
+        param([string]$OpenPath, [string]$Ext, [bool[]]$Hits)
         $fs = $null
         $zip = $null
         try {
@@ -241,7 +396,11 @@ $WorkerChunkScript = {
                 try {
                     $es = $entry.Open()
                     $text = Extract-XmlTextFromStream -Stream $es
-                    if (Test-TextMatch -Text $text) {
+                    if ($hasExclusions -and (Test-AnyExcluded -Text $text)) {
+                        return $false
+                    }
+                    Update-PositiveHits -Text $text -Hits $Hits
+                    if (-not $hasExclusions -and (Test-PositiveSatisfied -Hits $Hits)) {
                         return $true
                     }
                 } catch {
@@ -256,7 +415,7 @@ $WorkerChunkScript = {
             if ($null -ne $zip) { $zip.Dispose() }
             if ($null -ne $fs) { $fs.Dispose() }
         }
-        return $false
+        return (Test-PositiveSatisfied -Hits $Hits)
     }
 
     function Expand-ZlibBytes {
@@ -394,7 +553,7 @@ $WorkerChunkScript = {
     }
 
     function Search-PdfBytes {
-        param([byte[]]$RawBytes)
+        param([byte[]]$RawBytes, [bool[]]$Hits)
         $latinText = $latin1.GetString($RawBytes)
         $streamMatches = $pdfStreamRx.Matches($latinText)
         foreach ($m in $streamMatches) {
@@ -425,12 +584,16 @@ $WorkerChunkScript = {
 
             if ($null -ne $decodedText -and $decodedText.IndexOf('BT', [System.StringComparison]::Ordinal) -ge 0) {
                 $extracted = Extract-PdfBtText -StreamText $decodedText
-                if (Test-TextMatch -Text $extracted) {
+                if ($hasExclusions -and (Test-AnyExcluded -Text $extracted)) {
+                    return $false
+                }
+                Update-PositiveHits -Text $extracted -Hits $Hits
+                if (-not $hasExclusions -and (Test-PositiveSatisfied -Hits $Hits)) {
                     return $true
                 }
             }
         }
-        return $false
+        return (Test-PositiveSatisfied -Hits $Hits)
     }
 
     function Decode-PlainTextBytes {
@@ -464,7 +627,20 @@ $WorkerChunkScript = {
     $results = [System.Collections.Generic.List[psobject]]::new($Paths.Length)
     foreach ($p in $Paths) {
         $targetName = if ($IsMatchFullPath) { $p } else { [System.IO.Path]::GetFileName($p) }
-        if (Test-TextMatch -Text $targetName) {
+
+        # Evaluate NOT exclusions against filename/path FIRST for instant rejection
+        if ($hasExclusions -and (Test-AnyExcluded -Text $targetName)) {
+            $results.Add([pscustomobject]@{
+                Path = $p; Matched = $false; MatchSource = '';
+                BytesRead = [long]0; Status = 'unmatched'; ErrorMessage = ''
+            })
+            continue
+        }
+
+        $hits = New-Object bool[] $positiveTerms.Count
+        Update-PositiveHits -Text $targetName -Hits $hits
+        $filenamePositive = ($hasPositives -and (Test-PositiveSatisfied -Hits $hits))
+        if ($filenamePositive -and -not $hasExclusions) {
             $results.Add([pscustomobject]@{
                 Path = $p; Matched = $true; MatchSource = 'filename';
                 BytesRead = [long]0; Status = 'matched'; ErrorMessage = ''
@@ -501,27 +677,38 @@ $WorkerChunkScript = {
             continue
         }
         if ($fileSize -eq 0) {
+            $hit = Test-PositiveSatisfied -Hits $hits
+            $src = if ($hit) { if ($filenamePositive) { 'filename' } else { 'content' } } else { '' }
             $results.Add([pscustomobject]@{
-                Path = $p; Matched = $false; MatchSource = '';
-                BytesRead = [long]0; Status = 'unmatched'; ErrorMessage = ''
+                Path = $p; Matched = $hit; MatchSource = $src;
+                BytesRead = [long]0;
+                Status = $(if ($hit) { 'matched' } else { 'unmatched' });
+                ErrorMessage = ''
             })
             continue
         }
 
         $ext = [System.IO.Path]::GetExtension($p).ToLowerInvariant()
         if ($binaryExts.Contains($ext)) {
-            $results.Add([pscustomobject]@{
-                Path = $p; Matched = $false; MatchSource = '';
-                BytesRead = [long]0; Status = 'skipped_binary'; ErrorMessage = ''
-            })
+            if ($filenamePositive) {
+                $results.Add([pscustomobject]@{
+                    Path = $p; Matched = $true; MatchSource = 'filename';
+                    BytesRead = [long]0; Status = 'matched'; ErrorMessage = ''
+                })
+            } else {
+                $results.Add([pscustomobject]@{
+                    Path = $p; Matched = $false; MatchSource = '';
+                    BytesRead = [long]0; Status = 'skipped_binary'; ErrorMessage = ''
+                })
+            }
             continue
         }
 
         if ($officeExts.Contains($ext)) {
-            $hit = Search-OfficeArchive -OpenPath $openPath -Ext $ext
+            $hit = Search-OfficeArchive -OpenPath $openPath -Ext $ext -Hits $hits
+            $src = if ($hit) { if ($filenamePositive) { 'filename' } else { 'content' } } else { '' }
             $results.Add([pscustomobject]@{
-                Path = $p; Matched = $hit;
-                MatchSource = $(if ($hit) { 'content' } else { '' });
+                Path = $p; Matched = $hit; MatchSource = $src;
                 BytesRead = [long]$fileSize;
                 Status = $(if ($hit) { 'matched' } else { 'unmatched' });
                 ErrorMessage = ''
@@ -541,10 +728,10 @@ $WorkerChunkScript = {
         }
 
         if ($ext -eq '.pdf') {
-            $hit = Search-PdfBytes -RawBytes $rawBytes
+            $hit = Search-PdfBytes -RawBytes $rawBytes -Hits $hits
+            $src = if ($hit) { if ($filenamePositive) { 'filename' } else { 'content' } } else { '' }
             $results.Add([pscustomobject]@{
-                Path = $p; Matched = $hit;
-                MatchSource = $(if ($hit) { 'content' } else { '' });
+                Path = $p; Matched = $hit; MatchSource = $src;
                 BytesRead = [long]$rawBytes.Length;
                 Status = $(if ($hit) { 'matched' } else { 'unmatched' });
                 ErrorMessage = ''
@@ -554,18 +741,33 @@ $WorkerChunkScript = {
 
         $decoded = Decode-PlainTextBytes -RawBytes $rawBytes
         if ($null -eq $decoded) {
+            if ($filenamePositive) {
+                $results.Add([pscustomobject]@{
+                    Path = $p; Matched = $true; MatchSource = 'filename';
+                    BytesRead = [long]$rawBytes.Length; Status = 'matched'; ErrorMessage = ''
+                })
+            } else {
+                $results.Add([pscustomobject]@{
+                    Path = $p; Matched = $false; MatchSource = '';
+                    BytesRead = [long]$rawBytes.Length; Status = 'skipped_binary'; ErrorMessage = ''
+                })
+            }
+            continue
+        }
+
+        if ($hasExclusions -and (Test-AnyExcluded -Text $decoded)) {
             $results.Add([pscustomobject]@{
                 Path = $p; Matched = $false; MatchSource = '';
-                BytesRead = [long]$rawBytes.Length;
-                Status = 'skipped_binary'; ErrorMessage = ''
+                BytesRead = [long]$rawBytes.Length; Status = 'unmatched'; ErrorMessage = ''
             })
             continue
         }
 
-        $hit = Test-TextMatch -Text $decoded
+        Update-PositiveHits -Text $decoded -Hits $hits
+        $hit = Test-PositiveSatisfied -Hits $hits
+        $src = if ($hit) { if ($filenamePositive) { 'filename' } else { 'content' } } else { '' }
         $results.Add([pscustomobject]@{
-            Path = $p; Matched = $hit;
-            MatchSource = $(if ($hit) { 'content' } else { '' });
+            Path = $p; Matched = $hit; MatchSource = $src;
             BytesRead = [long]$rawBytes.Length;
             Status = $(if ($hit) { 'matched' } else { 'unmatched' });
             ErrorMessage = ''
@@ -622,6 +824,7 @@ if ($ThrottleLimit -gt 1 -and $allPaths.Length -gt 1) {
                 AddArgument($Query).
                 AddArgument([bool]$CaseSensitive).
                 AddArgument([bool]$Regex).
+                AddArgument([bool]$Literal).
                 AddArgument([bool]$MatchFullPath).
                 AddArgument($maxBytes)
             $handle = $ps.BeginInvoke()
@@ -644,7 +847,7 @@ if ($ThrottleLimit -gt 1 -and $allPaths.Length -gt 1) {
         $pool.Dispose()
     }
 } elseif ($allPaths.Length -gt 0) {
-    $chunkOut = & $WorkerChunkScript $allPaths $Query ([bool]$CaseSensitive) ([bool]$Regex) ([bool]$MatchFullPath) $maxBytes
+    $chunkOut = & $WorkerChunkScript $allPaths $Query ([bool]$CaseSensitive) ([bool]$Regex) ([bool]$Literal) ([bool]$MatchFullPath) $maxBytes
     foreach ($sub in $chunkOut) {
         $allResults.Add($sub)
     }

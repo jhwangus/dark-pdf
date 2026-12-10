@@ -16,6 +16,7 @@ if str(DISK_TOOLS_DIR) not in sys.path:
 
 import benchmark_search  # noqa: E402
 import diff_index  # noqa: E402
+import grep_v  # noqa: E402
 import search_working_list  # noqa: E402
 import snapshot_disk  # noqa: E402
 
@@ -425,3 +426,224 @@ def test_part3_match_full_path_and_regex_parity(tmp_path: Path) -> None:
     assert ps_fp_proc.returncode == 0, ps_fp_proc.stderr
     assert py_fp.read_text(encoding="utf-8").splitlines() == [str(f1), str(f2)]
     assert ps_fp.read_text(encoding="utf-8").splitlines() == [str(f1), str(f2)]
+
+
+def test_part3_boolean_query_and_not_ordering_parity(tmp_path: Path) -> None:
+    """Verify Boolean OR/NOT queries match identically regardless of NOT placement."""
+    docs = tmp_path / "mixed"
+    docs.mkdir()
+
+    # Should MATCH
+    f_oasys_txt = docs / "oasys_brief.txt"
+    f_oasys_txt.write_text("Clean plain text document.", encoding="utf-8")
+
+    f_gds_xlsx = docs / "chip_layout.xlsx"
+    benchmark_search._build_minimal_xlsx(f_gds_xlsx, ["Layer1", "GDS II tapeout"])
+
+    f_apple_pptx = docs / "partner.pptx"
+    benchmark_search._build_minimal_pptx(f_apple_pptx, ["Agenda", "Apple integration"])
+
+    f_oasys_pdf = docs / "spec.pdf"
+    f_oasys_pdf.write_bytes(
+        benchmark_search._build_minimal_pdf("Oasys synthesis guide", compress=True)
+    )
+
+    f_gds_png = docs / "GDS_diagram.png"
+    f_gds_png.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00binary")
+
+    # Should be EXCLUDED by NOT html / NOT exe (even though positive terms appear)
+    f_oasys_html = docs / "oasys_report.html"
+    f_oasys_html.write_text("<html><body>oasys page</body></html>", encoding="utf-8")
+
+    f_apple_exe = docs / "Apple_installer.exe"
+    f_apple_exe.write_bytes(b"MZ\x00\x00binary")
+
+    f_gds_mentions_html = docs / "gds_notes.txt"
+    f_gds_mentions_html.write_text(
+        "GDS export rendered as html table.", encoding="utf-8"
+    )
+
+    f_apple_pdf_html = docs / "apple_web.pdf"
+    f_apple_pdf_html.write_bytes(
+        benchmark_search._build_minimal_pdf("Apple html template", compress=True)
+    )
+
+    f_oasys_docx_exe = docs / "oasys_tool.docx"
+    benchmark_search._build_minimal_docx(
+        f_oasys_docx_exe, ["Run the oasys helper.exe binary."]
+    )
+
+    # Should NOT match (no positive terms)
+    f_unrelated = docs / "ordinary.txt"
+    f_unrelated.write_text("Routine meeting notes.", encoding="utf-8")
+
+    all_files = [
+        f_oasys_txt,
+        f_gds_xlsx,
+        f_apple_pptx,
+        f_oasys_pdf,
+        f_gds_png,
+        f_oasys_html,
+        f_apple_exe,
+        f_gds_mentions_html,
+        f_apple_pdf_html,
+        f_oasys_docx_exe,
+        f_unrelated,
+    ]
+    wl = tmp_path / "wl.txt"
+    wl.write_text(
+        "\n".join(f"2026-12-09T00:00:00Z\t{p}\tNEW" for p in all_files) + "\n",
+        encoding="utf-8",
+    )
+
+    expected = [
+        str(f_oasys_txt),
+        str(f_gds_xlsx),
+        str(f_apple_pptx),
+        str(f_oasys_pdf),
+        str(f_gds_png),
+    ]
+
+    queries = [
+        "oasys OR GDS OR Apple OR NOT html OR NOT exe",
+        "NOT html NOT exe oasys OR GDS OR Apple",
+        "oasys OR GDS OR Apple NOT html NOT exe",
+    ]
+
+    for q_idx, query in enumerate(queries):
+        for workers in (1, 4):
+            py_out = tmp_path / f"py_q{q_idx}_w{workers}.txt"
+            ps_out = tmp_path / f"ps_q{q_idx}_w{workers}.txt"
+
+            rc = search_working_list.main(
+                [str(wl), query, "--output", str(py_out), "--workers", str(workers)]
+            )
+            assert rc == 0
+            py_hits = py_out.read_text(encoding="utf-8").splitlines()
+            assert py_hits == expected, f"Python mismatch for query={query!r}"
+
+            ps_proc = subprocess.run(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(PS_SCANNER),
+                    "-WorkingList",
+                    str(wl),
+                    "-Query",
+                    query,
+                    "-OutputPath",
+                    str(ps_out),
+                    "-ThrottleLimit",
+                    str(workers),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert ps_proc.returncode == 0, ps_proc.stderr
+            ps_hits = ps_out.read_text(encoding="utf-8").splitlines()
+            assert ps_hits == py_hits, f"PowerShell mismatch for query={query!r}"
+
+    # Verify --literal / -Literal disables Boolean operator parsing
+    lit_file = docs / "boolean_phrase.txt"
+    lit_file.write_text("Literal string: oasys OR GDS here.", encoding="utf-8")
+    wl_lit = tmp_path / "wl_lit.txt"
+    wl_lit.write_text(
+        f"2026-12-09T00:00:00Z\t{f_oasys_txt}\n2026-12-09T00:00:00Z\t{lit_file}\n",
+        encoding="utf-8",
+    )
+    py_lit = tmp_path / "py_lit.txt"
+    ps_lit = tmp_path / "ps_lit.txt"
+    assert (
+        search_working_list.main(
+            [str(wl_lit), "oasys OR GDS", "--literal", "-o", str(py_lit)]
+        )
+        == 0
+    )
+    ps_lit_proc = subprocess.run(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(PS_SCANNER),
+            "-WorkingList",
+            str(wl_lit),
+            "-Query",
+            "oasys OR GDS",
+            "-Literal",
+            "-OutputPath",
+            str(ps_lit),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ps_lit_proc.returncode == 0, ps_lit_proc.stderr
+    assert py_lit.read_text(encoding="utf-8").splitlines() == [str(lit_file)]
+    assert ps_lit.read_text(encoding="utf-8").splitlines() == [str(lit_file)]
+
+
+def test_grep_v_filters_files_patterns_regex_and_inplace(tmp_path: Path) -> None:
+    """Verify grep_v.py inverse filtering across files, pattern files, and stdin."""
+    src = tmp_path / "working-list.txt"
+    src.write_text(
+        "\n".join(
+            [
+                r"2026-12-09T00:00:00Z	D:\Proj\oasys_report.pdf	NEW",
+                r"2026-12-09T00:00:00Z	D:\Proj\index.html	NEW",
+                r"2026-12-09T00:00:00Z	D:\Proj\setup.EXE	NEW",
+                r"2026-12-09T00:00:00Z	D:\Proj\GDS_spec.docx	MODIFIED",
+                r"2026-12-09T00:00:00Z	D:\Proj\temp_cache.tmp	NEW",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # 1. Multiple literal -e exclusions written atomically to -o
+    out1 = tmp_path / "filtered.txt"
+    rc = grep_v.main([str(src), "-e", ".html", "-e", ".exe", "-o", str(out1)])
+    assert rc == 0
+    kept = out1.read_text(encoding="utf-8").splitlines()
+    assert len(kept) == 3
+    assert all(".html" not in line and ".EXE" not in line for line in kept)
+
+    # 2. Pattern file + regex + line numbers
+    pat_file = tmp_path / "excludes.txt"
+    pat_file.write_text(r"\.(html|exe|tmp)\b" + "\n", encoding="utf-8")
+    out2 = tmp_path / "regex_filtered.txt"
+    rc2 = grep_v.main([str(src), "-f", str(pat_file), "--regex", "-n", "-o", str(out2)])
+    assert rc2 == 0
+    kept2 = out2.read_text(encoding="utf-8").splitlines()
+    assert len(kept2) == 2
+    assert kept2[0].startswith("1:")
+    assert kept2[1].startswith("4:")
+
+    # 3. Count mode (-c)
+    out_cnt = tmp_path / "count.txt"
+    rc3 = grep_v.main([str(src), "-e", ".html", "-e", ".exe", "-c", "-o", str(out_cnt)])
+    assert rc3 == 0
+    assert out_cnt.read_text(encoding="utf-8").strip() == "3"
+
+    # 4. In-place atomic filtering
+    copy_file = tmp_path / "inplace.txt"
+    copy_file.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+    rc4 = grep_v.main([str(copy_file), "-e", ".tmp", "--in-place"])
+    assert rc4 == 0
+    assert len(copy_file.read_text(encoding="utf-8").splitlines()) == 4
+
+    # 5. Stdin pipe subprocess check
+    proc = subprocess.run(
+        [sys.executable, str(DISK_TOOLS_DIR / "grep_v.py"), "-e", "html", "-e", "exe"],
+        input="oasys.pdf\nindex.html\nsetup.EXE\nApple.docx\n",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0
+    assert proc.stdout.splitlines() == ["oasys.pdf", "Apple.docx"]
