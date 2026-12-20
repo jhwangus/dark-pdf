@@ -12,8 +12,8 @@ All operations are **non-destructive** (source PDFs are never overwritten) and p
 - **Self-Contained MRC Conversion:** Segments flat raster scans into crisp high-DPI 1-bit text masks (CCITT G4 / Flate) plus compact low-DPI background/foreground layers (JPEG2000 / JPEG).
 - **In-Place Existing-MRC Handling:** Preserves existing 1-bit JBIG2/CCITT masks on already-MRC PDFs while enhancing or recompressing their continuous-tone layers.
 - **Born-Digital Vector Preservation:** Keeps native vector text and graphics intact while optionally optimizing oversized embedded images.
-- **Live Side-by-Side Desktop Preview:** Compare Original vs. Enhanced/Compressed pages in real time, inspect estimated byte savings, and toggle **Show MRC Text Mask**.
-- **Smart Directory Inspection & Batch Processing:** Classify mixed folders (`flat_raster`, `mrc`, `vector`) and automatically route each PDF to MRC, compression, or skip, discarding outputs that don't shrink.
+- **Live Side-by-Side Desktop Preview & Batch Queue:** Compare Original vs. Enhanced/Compressed pages in real time, inspect estimated byte savings, toggle **Show MRC Text Mask**, and stage multiple books with custom per-book settings in the **Queue** tab.
+- **Directory Inspection:** Classify mixed folders (`flat_raster`, `mrc`, `vector`) and recommend MRC, compression, enhancement, or skip for each PDF.
 
 ---
 
@@ -63,6 +63,7 @@ dark-pdf
   - **MRC Settings:** Text Mask DPI, Background/Foreground DPI, **Show MRC Text Mask** overlay, and **Force MRC even if larger**.
   - **Preserve first page (book cover)** (checked by default) keeps page 1 untouched on multi-page PDFs.
   - Defaults Save As to `<name>_mrc.pdf` (MRC strategy) or `<name>_compressed.pdf` (Resolution strategy).
+- **Queue Tab:** Stage multiple PDFs with their tuned Enhance or Compress settings via **Add to Queue** / **Update Queue** (no duplicates; double-click or click **Edit** to tweak any queued book), save/load queues as JSON, enforce an optional **"Discard if > 80% of original"** size guard, and execute sequentially with per-book/per-page progress and cancellation.
 - **Shortcuts:** `Ctrl+O` (Open), `Ctrl+S` (Export/Compress), `Ctrl+0` (Fit Page), `Left` / `Right` (Previous/Next Page), drag-and-drop PDF onto the window.
 
 ---
@@ -77,8 +78,8 @@ Writes `<input>_enhanced.pdf` by default.
 # Standard scan cleanup at original DPI
 dark-pdf scan.pdf --preset standard-scan
 
-# Custom sliders, shadow flattening, specific/open-ended/skipped pages, discard if larger
-dark-pdf scan.pdf --lightness 0.5 --darkness 0.6 --flatten-shadows --pages "-10, 20-49, 115-" --skip-pages "1, 25" --discard-if-larger
+# Custom sliders, shadow flattening, specific/open-ended/skipped pages, discard if > 80% of input
+dark-pdf scan.pdf --lightness 0.5 --darkness 0.6 --flatten-shadows --pages "-10, 20-49, 115-" --skip-pages "1, 25" --max-size-percent 80
 ```
 
 ### 2. Convert Non-MRC Scans to MRC (`dark-pdf mrc <input>`)
@@ -89,8 +90,8 @@ Writes `<input>_mrc.pdf` by default.
 # Convert flat raster scan to balanced MRC
 dark-pdf mrc scan.pdf
 
-# Clean up dark/yellowed paper and convert to MRC, skipping pages 1 and 10-12
-dark-pdf mrc scan.pdf --enhance-preset standard-scan --skip-pages "1, 10-12" --discard-if-larger
+# Clean up dark/yellowed paper and convert to MRC, skipping pages 1 and 10-12, discard if > 80%
+dark-pdf mrc scan.pdf --enhance-preset standard-scan --skip-pages "1, 10-12" --max-size-percent 80
 
 # Force MRC conversion on non-photo raster pages even if a page grows
 dark-pdf mrc scan.pdf --preset original --force-mrc
@@ -101,8 +102,8 @@ dark-pdf mrc scan.pdf --preset original --force-mrc
 Writes `<input>_compressed.pdf` by default. Supports `--strategy mrc` (default) and `--strategy resolution`.
 
 ```powershell
-# Balanced MRC compression
-dark-pdf compress book.pdf --strategy mrc --preset balanced
+# Balanced MRC compression, discarding output if larger than 80% of original
+dark-pdf compress book.pdf --strategy mrc --preset balanced --max-size-percent 80
 
 # Resolution downsampling with 1-bit B&W CCITT G4 codec
 dark-pdf compress book.pdf --strategy resolution --dpi 150 --codec bw1 --discard-if-larger
@@ -120,39 +121,9 @@ dark-pdf inspect
 dark-pdf inspect "D:\Books" --recursive --json
 ```
 
-### 5. Batch Process a Directory (`dark-pdf batch [directory]`)
-
-Automatically inspects and routes every PDF in a folder (`flat_raster` → `_mrc.pdf`, existing `mrc` → `_compressed.pdf`, small `vector` → skipped), skipping already-generated `*_mrc.pdf`, `*_compressed.pdf`, and `*_enhanced.pdf` files. Discards larger outputs by default (`--discard-if-larger`).
-
-```powershell
-# Preview planned actions without writing files
-dark-pdf batch "D:\Books" --dry-run
-
-# Process current directory (auto-enhance dingy scans, discard larger outputs)
-dark-pdf batch
-
-# Skip PDFs smaller than 5 MB, scan subdirectories, write into a separate folder
-dark-pdf batch "D:\Books" --recursive --min-size-mb 5 --output-dir "D:\Books_Processed"
-
-# Force enhancement off and emit machine-readable JSON summary
-dark-pdf batch "D:\Books" --enhance never --json
-```
-
-**Common `batch` options:**
-- `--recursive` / `-r`: Scan subdirectories recursively.
-- `--dry-run`: Inspect and print planned actions without writing files.
-- `--output-dir <dir>`: Write outputs to a separate folder (mirroring subfolder layout).
-- `--min-size-mb <MB>`: Skip any PDF file smaller than this size in MB (default: `0.0`).
-- `--min-vector-mb <MB>`: Minimum size in MB before optimizing embedded images in vector PDFs (default: `2.0`).
-- `--enhance {auto,always,never}`: Enhancement policy (default: `auto` when paper luminance `< 235`).
-- `--enhance-preset <name>`: Preset used when enhancement runs (default: `standard-scan`).
-- `--preset {smallest,balanced,sharpest,original}`: MRC/compression preset (default: `balanced`).
-- `--force-mrc`: Force MRC conversion on non-photo raster pages even if a page grows.
-- `--preserve-first-page` / `--no-preserve-first-page`: Keep page 1 (book cover) verbatim on multi-page PDFs (default: enabled in `batch`).
-- `--preserve-photo-pages` / `--no-preserve-photo-pages`: Keep photo-dominated pages verbatim without downsampling, enhancement, or recompression (default: disabled; also available on `mrc` and `compress`).
-- `--max-size-percent <percent>`: Maximum allowed output size as a percentage of the original PDF size; outputs larger than this threshold are discarded (default: `80`).
-- `--discard-if-larger` / `--no-discard-if-larger`: Enable/disable discarding outputs above `--max-size-percent` (default: enabled).
-- `--json`: Print a JSON summary for scripting.
+**Size-guard options (available on `enhance`, `mrc`, and `compress`):**
+- `--discard-if-larger`: Discard the output PDF if its size is ≥ 100% of the input PDF.
+- `--max-size-percent <PCT>`: Discard the output PDF if its size exceeds `<PCT>%` of the input PDF (e.g., `--max-size-percent 80`).
 
 ---
 

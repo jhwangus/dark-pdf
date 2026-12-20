@@ -11,14 +11,9 @@ from pathlib import Path
 
 from dark_pdf.batch import (
     DEFAULT_LUMA_THRESHOLD,
-    DEFAULT_MAX_SIZE_PERCENT,
     DEFAULT_MIN_VECTOR_BYTES,
     DEFAULT_SAMPLE_PAGES,
-    BatchEnhanceMode,
-    BatchFileOutcome,
-    BatchOptions,
     PdfInspection,
-    batch_process_directory,
     discover_pdfs,
     inspect_pdf,
 )
@@ -34,7 +29,7 @@ from dark_pdf.compressor import (
     compress_pdf,
     format_bytes_human,
 )
-from dark_pdf.enhancer import PRESETS, EnhancementConfig, PresetName, get_preset
+from dark_pdf.enhancer import PRESETS, EnhancementConfig, get_preset
 from dark_pdf.pipeline import ExportOptions, enhance_pdf_with_result
 
 
@@ -121,6 +116,39 @@ def _parse_dpi(raw: str) -> int | None:
     return value
 
 
+def _parse_max_size_percent(raw: str) -> float:
+    """Parse CLI ``--max-size-percent`` as a positive percentage."""
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"Invalid --max-size-percent {raw!r}: expected a positive number."
+        ) from exc
+    if value <= 0.0:
+        raise argparse.ArgumentTypeError(
+            f"Invalid --max-size-percent {raw!r}: must be greater than 0."
+        )
+    return value
+
+
+def _format_discard_message(
+    input_bytes: int,
+    output_bytes: int,
+    output_path: Path,
+    max_size_percent: float | None,
+) -> str:
+    """Format a human-readable CLI message when an output PDF is discarded."""
+    in_str = format_bytes_human(input_bytes)
+    out_str = format_bytes_human(output_bytes)
+    if max_size_percent is not None and input_bytes > 0:
+        pct = (output_bytes / input_bytes) * 100.0
+        return (
+            f"Discarded output ({pct:.0f}% > {max_size_percent:g}%, "
+            f"{out_str} vs {in_str}): {output_path}"
+        )
+    return f"Discarded output ({out_str} >= {in_str}): {output_path}"
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Construct the CLI argument parser.
 
@@ -131,8 +159,8 @@ def build_parser() -> argparse.ArgumentParser:
         prog="dark-pdf",
         description="Lighten PDF page backgrounds and darken text.",
         epilog=(
-            "Subcommands: compress, mrc, inspect, batch. "
-            "Run 'dark-pdf <subcommand> --help' (e.g. 'dark-pdf batch --help') "
+            "Subcommands: compress, mrc, inspect. "
+            "Run 'dark-pdf <subcommand> --help' (e.g. 'dark-pdf mrc --help') "
             "for subcommand options."
         ),
     )
@@ -246,6 +274,15 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Discard the generated output PDF if its size is greater than or "
             "equal to the input PDF (exits with status 0)."
+        ),
+    )
+    parser.add_argument(
+        "--max-size-percent",
+        type=_parse_max_size_percent,
+        default=None,
+        help=(
+            "Discard the output PDF if its size exceeds this percentage of the "
+            "original PDF (e.g., 80 discards outputs larger than 80%% of input)."
         ),
     )
     parser.add_argument(
@@ -426,6 +463,15 @@ def build_compress_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--max-size-percent",
+        type=_parse_max_size_percent,
+        default=None,
+        help=(
+            "Discard the output PDF if its size exceeds this percentage of the "
+            "original PDF (e.g., 80 discards outputs larger than 80%% of input)."
+        ),
+    )
+    parser.add_argument(
         "--pages",
         "--page-range",
         dest="page_range",
@@ -588,6 +634,15 @@ def build_mrc_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--max-size-percent",
+        type=_parse_max_size_percent,
+        default=None,
+        help=(
+            "Discard the output PDF if its size exceeds this percentage of the "
+            "original PDF (e.g., 80 discards outputs larger than 80%% of input)."
+        ),
+    )
+    parser.add_argument(
         "--pages",
         "--page-range",
         dest="page_range",
@@ -705,6 +760,8 @@ def _run_compress_cli(argv: Sequence[str]) -> int:
         preset: CompressionPreset = args.preset
         codec: ResolutionCodec = args.codec
         enhancement = _resolve_compress_enhancement(args)
+        max_size_pct: float | None = args.max_size_percent
+        max_output_ratio = max_size_pct / 100.0 if max_size_pct is not None else None
         options = CompressionOptions(
             strategy=strategy,
             preset=preset,
@@ -720,7 +777,9 @@ def _run_compress_cli(argv: Sequence[str]) -> int:
             page_range=args.page_range,
             skip_page_range=args.skip_page_range,
             never_inflate=not bool(args.force_mrc),
-            discard_if_larger=bool(args.discard_if_larger),
+            discard_if_larger=bool(args.discard_if_larger)
+            or max_output_ratio is not None,
+            max_output_ratio=max_output_ratio,
             preserve_first_page=bool(args.preserve_first_page),
             preserve_photo_pages=bool(args.preserve_photo_pages),
             enhancement=enhancement,
@@ -736,9 +795,14 @@ def _run_compress_cli(argv: Sequence[str]) -> int:
         return 1
 
     if stats.discarded:
-        in_str = format_bytes_human(stats.input_bytes)
-        out_str = format_bytes_human(stats.output_bytes)
-        print(f"Discarded output ({out_str} >= {in_str}): {stats.output_path}")
+        print(
+            _format_discard_message(
+                stats.input_bytes,
+                stats.output_bytes,
+                stats.output_path,
+                max_size_pct,
+            )
+        )
         return 0
 
     print(f"Saved compressed PDF to {stats.output_path}")
@@ -762,6 +826,8 @@ def _run_mrc_cli(argv: Sequence[str]) -> int:
     try:
         preset: CompressionPreset = args.preset
         enhancement = _resolve_compress_enhancement(args)
+        max_size_pct: float | None = args.max_size_percent
+        max_output_ratio = max_size_pct / 100.0 if max_size_pct is not None else None
         options = CompressionOptions(
             strategy="mrc",
             preset=preset,
@@ -774,7 +840,9 @@ def _run_mrc_cli(argv: Sequence[str]) -> int:
             page_range=args.page_range,
             skip_page_range=args.skip_page_range,
             never_inflate=not bool(args.force_mrc),
-            discard_if_larger=bool(args.discard_if_larger),
+            discard_if_larger=bool(args.discard_if_larger)
+            or max_output_ratio is not None,
+            max_output_ratio=max_output_ratio,
             preserve_first_page=bool(args.preserve_first_page),
             preserve_photo_pages=bool(args.preserve_photo_pages),
             enhancement=enhancement,
@@ -790,9 +858,14 @@ def _run_mrc_cli(argv: Sequence[str]) -> int:
         return 1
 
     if stats.discarded:
-        in_str = format_bytes_human(stats.input_bytes)
-        out_str = format_bytes_human(stats.output_bytes)
-        print(f"Discarded output ({out_str} >= {in_str}): {stats.output_path}")
+        print(
+            _format_discard_message(
+                stats.input_bytes,
+                stats.output_bytes,
+                stats.output_path,
+                max_size_pct,
+            )
+        )
         return 0
 
     print(f"Saved MRC PDF to {stats.output_path}")
@@ -918,235 +991,8 @@ def _run_inspect_cli(argv: Sequence[str]) -> int:
     return 1 if errors else 0
 
 
-def build_batch_parser() -> argparse.ArgumentParser:
-    """Construct the CLI argument parser for ``dark-pdf batch``."""
-    parser = argparse.ArgumentParser(
-        prog="dark-pdf batch",
-        description=(
-            "Inspect and batch-process all PDFs in a directory, automatically "
-            "routing each file to MRC, compression, or skip, and discarding "
-            "outputs that do not shrink."
-        ),
-    )
-    parser.add_argument(
-        "directory",
-        type=Path,
-        nargs="?",
-        default=Path("."),
-        help="Directory containing PDF files (default: current directory).",
-    )
-    parser.add_argument(
-        "-r",
-        "--recursive",
-        action="store_true",
-        default=False,
-        help="Scan subdirectories recursively.",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        default=False,
-        help="Inspect files and print planned actions without writing outputs.",
-    )
-    parser.add_argument(
-        "--output-dir",
-        type=Path,
-        default=None,
-        help="Optional destination directory (defaults to beside each source PDF).",
-    )
-    parser.add_argument(
-        "--preset",
-        type=_parse_compress_preset,
-        default="balanced",
-        help=(
-            "Compression/MRC preset: 'smallest', 'balanced' (default), "
-            "'sharpest' (or 'sharp-text'), or 'original'."
-        ),
-    )
-    parser.add_argument(
-        "--enhance",
-        dest="enhance_mode",
-        choices=("auto", "always", "never"),
-        default="auto",
-        help=(
-            "Enhancement policy: 'auto' (default, enable on dark/yellowed "
-            "scans), 'always', or 'never'."
-        ),
-    )
-    parser.add_argument(
-        "--enhance-preset",
-        choices=tuple(PRESETS.keys()),
-        default="standard-scan",
-        help=(
-            "Enhancement preset used when enhancement is enabled "
-            "(default: standard-scan)."
-        ),
-    )
-    parser.add_argument(
-        "--luma-threshold",
-        type=float,
-        default=DEFAULT_LUMA_THRESHOLD,
-        help=(
-            "Paper brightness threshold (0-255) for '--enhance auto' "
-            f"(default: {DEFAULT_LUMA_THRESHOLD:.0f})."
-        ),
-    )
-    parser.add_argument(
-        "--min-vector-mb",
-        type=float,
-        default=DEFAULT_MIN_VECTOR_BYTES / (1024.0 * 1024.0),
-        help=(
-            "Minimum size in MB before optimizing embedded images in vector "
-            "PDFs (default: 2.0)."
-        ),
-    )
-    parser.add_argument(
-        "--min-size-mb",
-        type=float,
-        default=0.0,
-        help=(
-            "Skip any PDF file smaller than this size in MB "
-            "(default: 0.0, process all sizes)."
-        ),
-    )
-    parser.add_argument(
-        "--grayscale",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Convert processed outputs to grayscale (default: preserve color).",
-    )
-    parser.add_argument(
-        "--universal-jpeg",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Force JPEG (/DCTDecode) instead of JPEG2000 for legacy viewers.",
-    )
-    parser.add_argument(
-        "--force-mrc",
-        action="store_true",
-        default=False,
-        help="Force MRC conversion on non-photo raster pages even if a page grows.",
-    )
-    parser.add_argument(
-        "--discard-if-larger",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help=(
-            "Discard outputs exceeding --max-size-percent of the source PDF "
-            "(default: enabled; use --no-discard-if-larger to keep all)."
-        ),
-    )
-    parser.add_argument(
-        "--max-size-percent",
-        type=float,
-        default=DEFAULT_MAX_SIZE_PERCENT,
-        help=(
-            "Maximum output size as a percentage of the original PDF size; "
-            "outputs larger than this threshold are discarded "
-            f"(default: {DEFAULT_MAX_SIZE_PERCENT:g})."
-        ),
-    )
-    parser.add_argument(
-        "--preserve-first-page",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help=(
-            "Keep page 1 (book cover) verbatim on multi-page PDFs "
-            "(default: enabled; use --no-preserve-first-page to convert it)."
-        ),
-    )
-    parser.add_argument(
-        "--preserve-photo-pages",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help=(
-            "Keep photo-dominated pages verbatim without downsampling or "
-            "recompression (default: disabled)."
-        ),
-    )
-    parser.add_argument(
-        "--sample-pages",
-        type=int,
-        default=DEFAULT_SAMPLE_PAGES,
-        help=(
-            f"Max evenly spaced pages to sample per PDF (0 = all pages; "
-            f"default: {DEFAULT_SAMPLE_PAGES})."
-        ),
-    )
-    parser.add_argument(
-        "--password",
-        type=str,
-        default=None,
-        help="Optional password for encrypted PDFs.",
-    )
-    parser.add_argument(
-        "--json",
-        dest="as_json",
-        action="store_true",
-        default=False,
-        help="Emit machine-readable JSON summary.",
-    )
-    return parser
-
-
-def _run_batch_cli(argv: Sequence[str]) -> int:
-    """Execute the ``dark-pdf batch`` subcommand."""
-    parser = build_batch_parser()
-    args = parser.parse_args(argv)
-
-    min_vector_bytes = max(0, int(round(float(args.min_vector_mb) * 1024 * 1024)))
-    min_file_bytes = max(0, int(round(float(args.min_size_mb) * 1024 * 1024)))
-    enhance_mode: BatchEnhanceMode = args.enhance_mode
-    enhance_preset: PresetName = args.enhance_preset
-    preset: CompressionPreset = args.preset
-    try:
-        options = BatchOptions(
-            recursive=bool(args.recursive),
-            dry_run=bool(args.dry_run),
-            output_dir=args.output_dir,
-            preset=preset,
-            enhance_mode=enhance_mode,
-            enhance_preset=enhance_preset,
-            luma_threshold=float(args.luma_threshold),
-            min_vector_bytes=min_vector_bytes,
-            min_file_bytes=min_file_bytes,
-            grayscale=bool(args.grayscale),
-            universal_jpeg=bool(args.universal_jpeg),
-            force_mrc=bool(args.force_mrc),
-            discard_if_larger=bool(args.discard_if_larger),
-            max_size_percent=float(args.max_size_percent),
-            preserve_first_page=bool(args.preserve_first_page),
-            preserve_photo_pages=bool(args.preserve_photo_pages),
-            sample_pages=int(args.sample_pages),
-            password=args.password,
-        )
-    except ValueError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
-
-    def _print_outcome(outcome: BatchFileOutcome) -> None:
-        if not args.as_json:
-            print(outcome.format_line())
-
-    try:
-        summary = batch_process_directory(
-            args.directory,
-            options,
-            on_outcome=_print_outcome,
-        )
-    except (FileNotFoundError, NotADirectoryError, ValueError, RuntimeError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
-
-    if args.as_json:
-        print(json.dumps(summary.to_dict(), indent=2))
-    else:
-        print(f"Summary: {summary.format_summary()}")
-    return 1 if summary.failed > 0 else 0
-
-
 def main(argv: Sequence[str] | None = None) -> int:
-    """Run the Dark PDF entry point (GUI, enhance, compress, mrc, inspect, or batch).
+    """Run the Dark PDF entry point (GUI, enhance, compress, mrc, or inspect).
 
     Args:
         argv: Optional sequence of command-line arguments; defaults to ``sys.argv[1:]``.
@@ -1161,8 +1007,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_mrc_cli(raw_argv[1:])
     if raw_argv and raw_argv[0] == "inspect":
         return _run_inspect_cli(raw_argv[1:])
-    if raw_argv and raw_argv[0] == "batch":
-        return _run_batch_cli(raw_argv[1:])
 
     parser = build_parser()
     args = parser.parse_args(raw_argv)
@@ -1180,6 +1024,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         config = _resolve_enhancement_config(args)
         compression: CompressionMode = args.compression
+        max_size_pct: float | None = args.max_size_percent
+        max_output_ratio = max_size_pct / 100.0 if max_size_pct is not None else None
         options = ExportOptions(
             dpi=args.dpi,
             enhancement=config,
@@ -1187,7 +1033,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             skip_page_range=args.skip_page_range,
             compression=compression,
             auto_grayscale=bool(args.auto_grayscale),
-            discard_if_larger=bool(args.discard_if_larger),
+            discard_if_larger=bool(args.discard_if_larger)
+            or max_output_ratio is not None,
+            max_output_ratio=max_output_ratio,
             preserve_first_page=bool(args.preserve_first_page),
         )
         result = enhance_pdf_with_result(
@@ -1201,9 +1049,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
     if result.discarded:
-        in_str = format_bytes_human(result.input_bytes)
-        out_str = format_bytes_human(result.output_bytes)
-        print(f"Discarded output ({out_str} >= {in_str}): {result.output_path}")
+        print(
+            _format_discard_message(
+                result.input_bytes,
+                result.output_bytes,
+                result.output_path,
+                max_size_pct,
+            )
+        )
         return 0
 
     print(f"Saved enhanced PDF to {result.output_path}")

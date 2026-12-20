@@ -82,8 +82,13 @@ class ExportOptions:
         auto_grayscale: When ``True``, automatically encode monochrome pages as
             1-channel grayscale even when ``enhancement.grayscale`` is ``False``.
         discard_if_larger: When ``True``, discard the generated output PDF
-            without writing ``output_path`` if its byte size is greater than
-            or equal to the input PDF size.
+            without writing ``output_path`` if its byte size exceeds the
+            allowed threshold (input size, or ``input_bytes * max_output_ratio``
+            when ``max_output_ratio`` is set).
+        max_output_ratio: Optional maximum allowed ratio of output bytes to
+            input bytes when ``discard_if_larger`` is ``True`` (e.g., ``0.8``
+            discards outputs larger than 80% of the original). ``None``
+            discards when ``output_bytes >= input_bytes``.
         preserve_first_page: When ``True`` and the PDF has more than one page,
             copy page 1 (book cover) verbatim without enhancement.
     """
@@ -95,14 +100,16 @@ class ExportOptions:
     compression: CompressionMode = "match"
     auto_grayscale: bool = True
     discard_if_larger: bool = False
+    max_output_ratio: float | None = None
     preserve_first_page: bool = False
 
     def __post_init__(self) -> None:
         """Validate export options.
 
         Raises:
-            ValueError: If ``dpi`` is specified and not a positive integer, or
-                ``compression`` is not a known compression mode.
+            ValueError: If ``dpi`` is specified and not a positive integer,
+                ``compression`` is not a known compression mode, or
+                ``max_output_ratio`` is non-positive.
         """
         if self.dpi is not None and self.dpi <= 0:
             raise ValueError(f"dpi must be a positive integer, got {self.dpi}")
@@ -110,6 +117,10 @@ class ExportOptions:
             valid = ", ".join(COMPRESSION_LABELS.keys())
             raise ValueError(
                 f"Unknown compression mode {self.compression!r}. Valid: {valid}"
+            )
+        if self.max_output_ratio is not None and self.max_output_ratio <= 0.0:
+            raise ValueError(
+                f"max_output_ratio must be positive, got {self.max_output_ratio}"
             )
 
 
@@ -1076,7 +1087,13 @@ def enhance_pdf_with_result(
 
         _check_cancelled(is_cancelled)
         tmp_bytes = tmp_path.stat().st_size
-        discarded = opts.discard_if_larger and tmp_bytes >= input_bytes
+        if opts.discard_if_larger:
+            if opts.max_output_ratio is not None:
+                discarded = tmp_bytes > int(input_bytes * opts.max_output_ratio)
+            else:
+                discarded = tmp_bytes >= input_bytes
+        else:
+            discarded = False
         if discarded:
             tmp_path.unlink(missing_ok=True)
             output_bytes = tmp_bytes
