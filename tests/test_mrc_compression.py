@@ -849,3 +849,264 @@ def test_forward_internal_goto_links_succeed_in_enhance_and_compress(
             if lk.get("kind") == pymupdf.LINK_GOTO
         ]
         assert 4 in gotos_e
+
+
+def _create_tiny_flat_jpeg_pdf(path: Path) -> Path:
+    """Create a tiny low-quality flat scan where high-quality re-encoding grows."""
+    doc = pymupdf.open()
+    h, w = 600, 450
+    yy, xx = np.mgrid[0:h, 0:w]
+    # High-variance textured color gradient + text at JPEG q=8 (~5 KB);
+    # re-encoding with --preset original (q=78) + --universal-jpeg grows larger.
+    r = (170 + 60 * np.sin(xx / 18.0) * np.cos(yy / 22.0)).astype(np.uint8)
+    g = (170 + 60 * np.cos(xx / 25.0) * np.sin(yy / 15.0)).astype(np.uint8)
+    b = (170 + 60 * np.sin((xx + yy) / 20.0)).astype(np.uint8)
+    img = np.stack([r, g, b], axis=-1)
+    for y in range(80, 520, 60):
+        cv2.putText(
+            img,
+            f"Tiny Scan Line {y}",
+            (25, y),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (20, 20, 20),
+            1,
+            cv2.LINE_AA,
+        )
+    with io.BytesIO() as buf:
+        Image.fromarray(img, mode="RGB").save(buf, format="JPEG", quality=8)
+        p = doc.new_page(width=144, height=192)
+        p.insert_image(p.rect, stream=buf.getvalue())
+    doc.save(path, garbage=4, deflate=True)
+    doc.close()
+    return path
+
+
+def test_cli_mrc_subcommand_default_name_and_force_mrc(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``dark-pdf mrc`` writes ``_mrc.pdf`` and ``--force-mrc`` forces conversion."""
+    src = _create_flat_scanned_text_pdf(tmp_path / "chapter.pdf")
+    default_mrc = tmp_path / "chapter_mrc.pdf"
+
+    assert main(["mrc", str(src), "--enhance-preset", "standard-scan"]) == 0
+    out_text = capsys.readouterr().out
+    assert "Saved MRC PDF" in out_text
+    assert default_mrc.is_file()
+    assert default_mrc.stat().st_size < src.stat().st_size
+
+    # On a tiny low-quality JPEG scan, --force-mrc forces MRC even if larger.
+    tiny = _create_tiny_flat_jpeg_pdf(tmp_path / "tiny_scan.pdf")
+    forced_out = tmp_path / "tiny_scan_forced_mrc.pdf"
+    stats_forced = compress_pdf(
+        tiny,
+        forced_out,
+        CompressionOptions(
+            strategy="mrc",
+            preset="original",
+            never_inflate=False,
+        ),
+    )
+    assert stats_forced.mrc_pages == 1
+    assert stats_forced.kept_original_pages == 0
+    assert forced_out.is_file()
+
+    cli_forced_out = tmp_path / "tiny_cli_forced.pdf"
+    assert (
+        main(
+            [
+                "mrc",
+                str(tiny),
+                "-o",
+                str(cli_forced_out),
+                "--preset",
+                "original",
+                "--force-mrc",
+            ]
+        )
+        == 0
+    )
+    assert cli_forced_out.is_file()
+    with pymupdf.open(cli_forced_out) as mdoc:
+        has_image_mask = any(
+            mdoc.xref_get_key(im[0], "ImageMask")[1] == "true"
+            for im in mdoc[0].get_images(full=True)
+        )
+        assert has_image_mask or is_mrc_page(mdoc, mdoc[0])
+
+
+def test_cli_discard_if_larger_across_mrc_compress_and_enhance(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``--discard-if-larger`` keeps smaller outputs and discards larger ones."""
+    # 1. Smaller output is kept.
+    big_scan = _create_flat_scanned_text_pdf(tmp_path / "shrinkable.pdf")
+    kept_mrc = tmp_path / "shrinkable_mrc.pdf"
+    assert main(["mrc", str(big_scan), "--discard-if-larger"]) == 0
+    assert "Saved MRC PDF" in capsys.readouterr().out
+    assert kept_mrc.is_file()
+    assert kept_mrc.stat().st_size < big_scan.stat().st_size
+
+    # 2. Larger output is discarded with exit code 0 without overwriting existing -o.
+    tiny = _create_tiny_flat_jpeg_pdf(tmp_path / "already_tiny.pdf")
+    sentinel = tmp_path / "existing_target.pdf"
+    sentinel.write_bytes(b"SENTINEL")
+
+    assert (
+        main(
+            [
+                "mrc",
+                str(tiny),
+                "-o",
+                str(sentinel),
+                "--preset",
+                "original",
+                "--force-mrc",
+                "--universal-jpeg",
+                "--discard-if-larger",
+            ]
+        )
+        == 0
+    )
+    mrc_out = capsys.readouterr().out
+    assert "Discarded output" in mrc_out
+    assert sentinel.read_bytes() == b"SENTINEL"
+
+    # 3. Also works on `compress` and default `enhance` when output does not exist.
+    comp_discarded = tmp_path / "comp_discarded.pdf"
+    assert (
+        main(
+            [
+                "compress",
+                str(tiny),
+                "-o",
+                str(comp_discarded),
+                "--strategy",
+                "mrc",
+                "--preset",
+                "original",
+                "--force-mrc",
+                "--universal-jpeg",
+                "--discard-if-larger",
+            ]
+        )
+        == 0
+    )
+    assert "Discarded output" in capsys.readouterr().out
+    assert not comp_discarded.exists()
+
+    enh_discarded = tmp_path / "enh_discarded.pdf"
+    assert (
+        main(
+            [
+                str(tiny),
+                "-o",
+                str(enh_discarded),
+                "--dpi",
+                "300",
+                "--compression",
+                "high",
+                "--discard-if-larger",
+            ]
+        )
+        == 0
+    )
+    assert "Discarded output" in capsys.readouterr().out
+    assert not enh_discarded.exists()
+
+
+def test_preserve_photo_pages_keeps_photo_verbatim_while_converting_text(
+    tmp_path: Path,
+) -> None:
+    """``--preserve-photo-pages`` keeps photo pages byte-identical while MRCing text."""
+    src = tmp_path / "mixed_photo_and_text.pdf"
+    doc = pymupdf.open()
+
+    # Page 1: text scan (should convert to MRC).
+    h, w = 900, 600
+    text_img = np.full((h, w, 3), 245, dtype=np.uint8)
+    for y in range(100, 820, 60):
+        cv2.putText(
+            text_img,
+            f"Text Page Line {y} Sample",
+            (30, y),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (20, 20, 20),
+            2,
+            cv2.LINE_AA,
+        )
+    with io.BytesIO() as buf:
+        Image.fromarray(text_img, mode="RGB").save(buf, format="JPEG", quality=92)
+        p1 = doc.new_page(width=144, height=216)
+        p1.insert_image(p1.rect, stream=buf.getvalue())
+
+    # Page 2: smooth full-page color photo (no crisp text).
+    yy, xx = np.mgrid[0:h, 0:w]
+    photo = np.stack(
+        [
+            (120 + 90 * np.sin(xx / 40.0)).astype(np.uint8),
+            (130 + 80 * np.cos(yy / 45.0)).astype(np.uint8),
+            (140 + 70 * np.sin((xx + yy) / 50.0)).astype(np.uint8),
+        ],
+        axis=-1,
+    )
+    with io.BytesIO() as buf:
+        Image.fromarray(photo, mode="RGB").save(buf, format="JPEG", quality=95)
+        p2 = doc.new_page(width=144, height=216)
+        p2.insert_image(p2.rect, stream=buf.getvalue())
+
+    doc.save(src)
+    doc.close()
+
+    with pymupdf.open(src) as sdoc:
+        orig_photo_stream = sdoc.xref_stream_raw(sdoc[1].get_images(full=True)[0][0])
+
+    # With preserve_photo_pages=True, page 1 -> MRC, page 2 -> verbatim original.
+    dst_preserved = tmp_path / "preserved_photo_mrc.pdf"
+    stats = compress_pdf(
+        src,
+        dst_preserved,
+        CompressionOptions(
+            strategy="mrc",
+            preset="smallest",
+            preserve_photo_pages=True,
+        ),
+    )
+    assert stats.mrc_pages == 1
+    assert stats.kept_original_pages == 1
+    assert stats.photo_fallback_pages == 0
+
+    with pymupdf.open(dst_preserved) as odoc:
+        new_photo_stream = odoc.xref_stream_raw(odoc[1].get_images(full=True)[0][0])
+        assert new_photo_stream == orig_photo_stream
+
+    # Preview also reports Preserved (Photo) on page 2.
+    prev = preview_compress_page(
+        src,
+        1,
+        CompressionOptions(strategy="mrc", preserve_photo_pages=True),
+    )
+    assert prev.detail_label == "Preserved (Photo)"
+
+    # CLI `dark-pdf mrc --preserve-photo-pages` works end-to-end.
+    cli_out = tmp_path / "cli_preserved_photo.pdf"
+    assert (
+        main(
+            [
+                "mrc",
+                str(src),
+                "-o",
+                str(cli_out),
+                "--preset",
+                "smallest",
+                "--preserve-photo-pages",
+            ]
+        )
+        == 0
+    )
+    with pymupdf.open(cli_out) as cdoc:
+        cli_photo_stream = cdoc.xref_stream_raw(cdoc[1].get_images(full=True)[0][0])
+        assert cli_photo_stream == orig_photo_stream
