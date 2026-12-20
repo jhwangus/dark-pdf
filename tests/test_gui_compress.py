@@ -375,3 +375,40 @@ def test_compress_original_preset_and_mrc_original_dpi_dropdowns_persist(
     assert opts2.keep_original_mask_dpi is True
     assert opts2.keep_original_layer_dpi is True
     w2.close()
+
+
+def test_gui_skip_page_range_and_compact_sidebar_height(
+    qtbot: QtBot,
+    tmp_path: Path,
+) -> None:
+    """Skip Pages controls work on both tabs and sidebar fits in 1200x800."""
+    src = _create_scanned_gui_pdf(tmp_path / "skip_gui.pdf", pages=3)
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.resize(1200, 800)
+    window.show()
+
+    with qtbot.waitSignal(window.preview_updated, timeout=5000):
+        assert window.open_document(src)
+
+    # Sidebar tabs fit comfortably inside a typical 800px-tall window without scrolling.
+    enhance_tab = window.mode_tabs.widget(0)
+    assert enhance_tab is not None
+    assert enhance_tab.sizeHint().height() <= 720
+
+    window.set_active_mode("compress")
+    scroll_area = window.mode_tabs.widget(1)
+    assert scroll_area is not None
+    assert window._compress_enhance_body.isVisible() is False
+
+    # Skip Pages input propagates into options and marks skipped pages in preview.
+    window.compress_preserve_first_page_checkbox.setChecked(False)
+    window.compress_skip_page_range_input.setText("1, 3")
+    assert window.current_compress_options().skip_page_range == "1, 3"
+    with qtbot.waitSignal(window.preview_updated, timeout=8000):
+        window.compress_skip_page_range_input.editingFinished.emit()
+    assert window.last_compress_detail == "Skipped"
+
+    window.skip_page_range_input.setText("2-")
+    assert window.current_export_options().skip_page_range == "2-"
+    window.close()

@@ -23,8 +23,8 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QFileDialog,
+    QFormLayout,
     QFrame,
-    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QInputDialog,
@@ -85,6 +85,7 @@ from dark_pdf.pipeline import (
     open_pdf,
     parse_page_range,
     render_page_rgb,
+    resolve_selected_pages,
 )
 
 _PREVIEW_DPI = 150
@@ -437,7 +438,7 @@ class MainWindow(QMainWindow):
     def _build_sidebar(self) -> QWidget:
         """Build tabbed Enhance | Compress sidebar controls."""
         self.mode_tabs = QTabWidget(self)
-        self.mode_tabs.setFixedWidth(295)
+        self.mode_tabs.setFixedWidth(325)
 
         enhance_tab = self._build_enhance_tab()
         compress_tab = self._build_compress_tab()
@@ -451,15 +452,19 @@ class MainWindow(QMainWindow):
         """Build presets, enhancement sliders, and export controls tab."""
         tab = QWidget(self)
         layout = QVBoxLayout(tab)
-        layout.setContentsMargins(6, 6, 6, 6)
-        layout.setSpacing(8)
+        layout.setContentsMargins(5, 5, 5, 5)
+        layout.setSpacing(5)
 
-        # Presets group.
+        # Presets group (single compact row).
         preset_group = QGroupBox("Presets", tab)
-        preset_layout = QVBoxLayout(preset_group)
+        preset_layout = QHBoxLayout(preset_group)
+        preset_layout.setContentsMargins(6, 4, 6, 6)
+        preset_layout.setSpacing(4)
         self.preset_buttons: dict[PresetName, QPushButton] = {}
         for key, label in PRESET_LABELS.items():
-            btn = QPushButton(label, preset_group)
+            short_label = "Standard" if key == "standard-scan" else label
+            btn = QPushButton(short_label, preset_group)
+            btn.setToolTip(label)
             btn.setCheckable(True)
             btn.clicked.connect(
                 lambda _checked=False, name=key: self.apply_preset(name)
@@ -471,7 +476,8 @@ class MainWindow(QMainWindow):
         # Enhancement controls group.
         controls_group = QGroupBox("Enhancement", tab)
         controls_layout = QVBoxLayout(controls_group)
-        controls_layout.setSpacing(6)
+        controls_layout.setContentsMargins(6, 4, 6, 6)
+        controls_layout.setSpacing(4)
 
         self.lightness_slider, self.lightness_value_label = self._add_slider_row(
             controls_layout,
@@ -483,13 +489,6 @@ class MainWindow(QMainWindow):
             "Text Darkness",
             self._on_slider_changed,
         )
-
-        self.flatten_shadows_checkbox = QCheckBox(
-            "Flatten Shadows / Uneven Lighting", controls_group
-        )
-        self.flatten_shadows_checkbox.toggled.connect(self._on_flatten_toggled)
-        controls_layout.addWidget(self.flatten_shadows_checkbox)
-
         self.shadow_strength_slider, self.shadow_strength_value_label = (
             self._add_slider_row(
                 controls_layout,
@@ -498,31 +497,65 @@ class MainWindow(QMainWindow):
             )
         )
 
-        self.grayscale_checkbox = QCheckBox("Grayscale Mode", controls_group)
+        enh_flags_row = QHBoxLayout()
+        enh_flags_row.setSpacing(6)
+        self.flatten_shadows_checkbox = QCheckBox("Flatten Shadows", controls_group)
+        self.flatten_shadows_checkbox.setToolTip(
+            "Flatten uneven lighting and page shadows."
+        )
+        self.flatten_shadows_checkbox.toggled.connect(self._on_flatten_toggled)
+        enh_flags_row.addWidget(self.flatten_shadows_checkbox)
+
+        self.grayscale_checkbox = QCheckBox("Grayscale", controls_group)
+        self.grayscale_checkbox.setToolTip("Convert output pages to grayscale.")
         self.grayscale_checkbox.toggled.connect(self._on_immediate_control_changed)
-        controls_layout.addWidget(self.grayscale_checkbox)
+        enh_flags_row.addWidget(self.grayscale_checkbox)
+        controls_layout.addLayout(enh_flags_row)
 
         layout.addWidget(controls_group)
 
         # Export group.
         export_group = QGroupBox("Export", tab)
         export_layout = QVBoxLayout(export_group)
-        export_layout.setSpacing(6)
+        export_layout.setContentsMargins(6, 4, 6, 6)
+        export_layout.setSpacing(5)
 
-        export_layout.addWidget(QLabel("Resolution (DPI)", export_group))
+        export_form = QFormLayout()
+        export_form.setContentsMargins(0, 0, 0, 0)
+        export_form.setSpacing(4)
+
         self.dpi_combo = QComboBox(export_group)
         for label, dpi_val in DPI_OPTIONS:
             self.dpi_combo.addItem(label, dpi_val)
         self.set_selected_dpi(None)
         self.dpi_combo.currentIndexChanged.connect(self._on_dpi_changed)
-        export_layout.addWidget(self.dpi_combo)
+        export_form.addRow("DPI:", self.dpi_combo)
 
-        export_layout.addWidget(QLabel("Compression", export_group))
         self.compression_combo = QComboBox(export_group)
         for mode_key, mode_label in COMPRESSION_LABELS.items():
             self.compression_combo.addItem(mode_label, mode_key)
         self.compression_combo.currentIndexChanged.connect(self._on_compression_changed)
-        export_layout.addWidget(self.compression_combo)
+        export_form.addRow("Quality:", self.compression_combo)
+
+        self.page_range_input = QLineEdit(export_group)
+        self.page_range_input.setPlaceholderText("All (e.g. 2-49, 110, 115-399)")
+        self.page_range_input.setToolTip(
+            "Comma-separated pages or ranges; spaces and open bounds allowed "
+            "(e.g. -10, 2-49, 110, 115-). Leave blank for all pages."
+        )
+        export_form.addRow("Pages:", self.page_range_input)
+
+        self.skip_page_range_input = QLineEdit(export_group)
+        self.skip_page_range_input.setPlaceholderText("None (e.g. 1, 10-15, 200-)")
+        self.skip_page_range_input.setToolTip(
+            "Comma-separated pages or ranges to skip (excluded pages stay "
+            "untouched in the output; open bounds like -3 or 200- allowed)."
+        )
+        self.skip_page_range_input.editingFinished.connect(
+            self._on_immediate_control_changed
+        )
+        export_form.addRow("Skip:", self.skip_page_range_input)
+        export_layout.addLayout(export_form)
 
         self.auto_grayscale_checkbox = QCheckBox(
             "Auto-grayscale monochrome pages", export_group
@@ -543,24 +576,10 @@ class MainWindow(QMainWindow):
         )
         export_layout.addWidget(self.preserve_first_page_checkbox)
 
-        export_layout.addWidget(QLabel("Pages to Enhance (optional)", export_group))
-        self.page_range_input = QLineEdit(export_group)
-        self.page_range_input.setPlaceholderText("All pages (e.g. 2-49, 110, 115-399)")
-        self.page_range_input.setToolTip(
-            "Comma-separated pages or ranges; spaces and open bounds allowed "
-            "(e.g. -10, 2-49, 110, 115-). Leave blank for all pages."
-        )
-        export_layout.addWidget(self.page_range_input)
-
-        range_hint = QLabel(
-            "Excluded pages stay untouched in the output.", export_group
-        )
-        range_hint.setWordWrap(True)
-        range_hint.setStyleSheet("color: #666; font-size: 11px;")
-        export_layout.addWidget(range_hint)
-
         self.export_button = QPushButton("Export PDF...", export_group)
-        self.export_button.setToolTip("Export enhanced PDF (Ctrl+S)")
+        self.export_button.setToolTip(
+            "Export enhanced PDF (Ctrl+S). Excluded/skipped pages stay untouched."
+        )
         self.export_button.clicked.connect(self.trigger_export)
         export_layout.addWidget(self.export_button)
 
@@ -589,13 +608,14 @@ class MainWindow(QMainWindow):
 
         tab = QWidget(scroll)
         layout = QVBoxLayout(tab)
-        layout.setContentsMargins(6, 6, 6, 6)
-        layout.setSpacing(8)
+        layout.setContentsMargins(5, 5, 5, 5)
+        layout.setSpacing(5)
 
         # Strategy & Presets group.
         strategy_group = QGroupBox("Compression Strategy", tab)
         strategy_layout = QVBoxLayout(strategy_group)
-        strategy_layout.setSpacing(6)
+        strategy_layout.setContentsMargins(6, 4, 6, 6)
+        strategy_layout.setSpacing(4)
 
         self.compress_strategy_combo = QComboBox(strategy_group)
         for strat_key, strat_label in COMPRESS_STRATEGY_LABELS.items():
@@ -605,11 +625,10 @@ class MainWindow(QMainWindow):
         )
         strategy_layout.addWidget(self.compress_strategy_combo)
 
-        strategy_layout.addWidget(QLabel("Preset", strategy_group))
-        preset_grid = QGridLayout()
-        preset_grid.setSpacing(4)
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(3)
         self.compress_preset_buttons: dict[CompressionPreset, QPushButton] = {}
-        for idx, (pkey, plabel) in enumerate(COMPRESS_PRESET_LABELS.items()):
+        for pkey, plabel in COMPRESS_PRESET_LABELS.items():
             btn = QPushButton(plabel, strategy_group)
             btn.setCheckable(True)
             mrc_spec = MRC_PRESETS[pkey]
@@ -635,27 +654,33 @@ class MainWindow(QMainWindow):
             btn.clicked.connect(
                 lambda _checked=False, name=pkey: self.apply_compress_preset(name)
             )
-            preset_grid.addWidget(btn, idx // 2, idx % 2)
+            preset_row.addWidget(btn)
             self.compress_preset_buttons[pkey] = btn
-        strategy_layout.addLayout(preset_grid)
+        strategy_layout.addLayout(preset_row)
         layout.addWidget(strategy_group)
 
-        # Optional background cleanup & text darkening group (same engine as Enhance).
+        # Collapsible optional background cleanup & text darkening group.
         self.compress_enhance_group = QGroupBox(
             "Background Cleanup & Text Darkening", tab
         )
         self.compress_enhance_group.setCheckable(True)
         self.compress_enhance_group.setChecked(False)
         self.compress_enhance_group.toggled.connect(self._on_compress_enhance_toggled)
-        cenh_layout = QVBoxLayout(self.compress_enhance_group)
-        cenh_layout.setSpacing(6)
+        cenh_outer = QVBoxLayout(self.compress_enhance_group)
+        cenh_outer.setContentsMargins(6, 4, 6, 4)
+        cenh_outer.setSpacing(0)
+
+        self._compress_enhance_body = QWidget(self.compress_enhance_group)
+        cenh_layout = QVBoxLayout(self._compress_enhance_body)
+        cenh_layout.setContentsMargins(0, 2, 0, 2)
+        cenh_layout.setSpacing(4)
 
         cenh_preset_row = QHBoxLayout()
-        cenh_preset_row.setSpacing(4)
+        cenh_preset_row.setSpacing(3)
         self.compress_enhance_preset_buttons: dict[PresetName, QPushButton] = {}
         for ekey, elabel in PRESET_LABELS.items():
             short_label = "Standard" if ekey == "standard-scan" else elabel
-            ebtn = QPushButton(short_label, self.compress_enhance_group)
+            ebtn = QPushButton(short_label, self._compress_enhance_body)
             ebtn.setToolTip(elabel)
             ebtn.setCheckable(True)
             ebtn.clicked.connect(
@@ -682,7 +707,7 @@ class MainWindow(QMainWindow):
             )
         )
         self.compress_flatten_shadows_checkbox = QCheckBox(
-            "Flatten Shadows / Uneven Lighting", self.compress_enhance_group
+            "Flatten Shadows / Uneven Lighting", self._compress_enhance_body
         )
         self.compress_flatten_shadows_checkbox.toggled.connect(
             self._on_compress_flatten_toggled
@@ -696,93 +721,105 @@ class MainWindow(QMainWindow):
             "Shadow Strength",
             self._on_compress_enhance_slider_changed,
         )
+        self._compress_enhance_body.setVisible(False)
+        cenh_outer.addWidget(self._compress_enhance_body)
         layout.addWidget(self.compress_enhance_group)
 
         # MRC-specific options.
         self.mrc_options_group = QGroupBox("MRC Settings", tab)
         mrc_layout = QVBoxLayout(self.mrc_options_group)
-        mrc_layout.setSpacing(6)
+        mrc_layout.setContentsMargins(6, 4, 6, 6)
+        mrc_layout.setSpacing(4)
 
-        mrc_layout.addWidget(QLabel("Text Mask Resolution", self.mrc_options_group))
+        mrc_form = QFormLayout()
+        mrc_form.setContentsMargins(0, 0, 0, 0)
+        mrc_form.setSpacing(4)
+
         self.compress_mask_dpi_combo = QComboBox(self.mrc_options_group)
         for label, dpi_val in MRC_MASK_DPI_OPTIONS:
             self.compress_mask_dpi_combo.addItem(label, dpi_val)
         self.compress_mask_dpi_combo.currentIndexChanged.connect(
             self._on_compress_control_changed
         )
-        mrc_layout.addWidget(self.compress_mask_dpi_combo)
+        mrc_form.addRow("Mask DPI:", self.compress_mask_dpi_combo)
 
-        mrc_layout.addWidget(
-            QLabel("Background / Foreground DPI", self.mrc_options_group)
-        )
         self.compress_layer_dpi_combo = QComboBox(self.mrc_options_group)
         for label, dpi_val in MRC_LAYER_DPI_OPTIONS:
             self.compress_layer_dpi_combo.addItem(label, dpi_val)
         self.compress_layer_dpi_combo.currentIndexChanged.connect(
             self._on_compress_control_changed
         )
-        mrc_layout.addWidget(self.compress_layer_dpi_combo)
+        mrc_form.addRow("Layer DPI:", self.compress_layer_dpi_combo)
+        mrc_layout.addLayout(mrc_form)
 
-        self.show_mrc_mask_checkbox = QCheckBox(
-            "Show MRC Text Mask", self.mrc_options_group
+        mrc_flags_row = QHBoxLayout()
+        mrc_flags_row.setSpacing(6)
+        self.show_mrc_mask_checkbox = QCheckBox("Show MRC Mask", self.mrc_options_group)
+        self.show_mrc_mask_checkbox.setToolTip(
+            "Overlay the 1-bit MRC text mask on the preview."
         )
         self.show_mrc_mask_checkbox.toggled.connect(self._on_compress_control_changed)
-        mrc_layout.addWidget(self.show_mrc_mask_checkbox)
+        mrc_flags_row.addWidget(self.show_mrc_mask_checkbox)
 
-        self.force_mrc_checkbox = QCheckBox(
-            "Force MRC even if larger", self.mrc_options_group
-        )
+        self.force_mrc_checkbox = QCheckBox("Force MRC", self.mrc_options_group)
         self.force_mrc_checkbox.setToolTip(
             "Convert non-photo raster pages to MRC even when larger than the "
             "original (keeps photo fallback and native vector pages intact)."
         )
         self.force_mrc_checkbox.toggled.connect(self._on_compress_control_changed)
-        mrc_layout.addWidget(self.force_mrc_checkbox)
+        mrc_flags_row.addWidget(self.force_mrc_checkbox)
+        mrc_layout.addLayout(mrc_flags_row)
         layout.addWidget(self.mrc_options_group)
 
         # Resolution-specific options.
         self.resolution_options_group = QGroupBox("Resolution Settings", tab)
-        res_layout = QVBoxLayout(self.resolution_options_group)
-        res_layout.setSpacing(6)
+        res_form = QFormLayout(self.resolution_options_group)
+        res_form.setContentsMargins(6, 4, 6, 6)
+        res_form.setSpacing(4)
 
-        res_layout.addWidget(QLabel("Target Resolution", self.resolution_options_group))
         self.compress_target_dpi_combo = QComboBox(self.resolution_options_group)
         for label, val in COMPRESS_TARGET_DPI_OPTIONS:
             self.compress_target_dpi_combo.addItem(label, val)
         self.compress_target_dpi_combo.currentIndexChanged.connect(
             self._on_compress_control_changed
         )
-        res_layout.addWidget(self.compress_target_dpi_combo)
+        res_form.addRow("Target DPI:", self.compress_target_dpi_combo)
 
-        res_layout.addWidget(QLabel("Codec", self.resolution_options_group))
         self.compress_codec_combo = QComboBox(self.resolution_options_group)
         for ckey, clabel in RESOLUTION_CODEC_LABELS.items():
             self.compress_codec_combo.addItem(clabel, ckey)
         self.compress_codec_combo.currentIndexChanged.connect(
             self._on_compress_control_changed
         )
-        res_layout.addWidget(self.compress_codec_combo)
+        res_form.addRow("Codec:", self.compress_codec_combo)
         self.resolution_options_group.hide()
         layout.addWidget(self.resolution_options_group)
 
         # Shared compression options & action.
         output_group = QGroupBox("Output", tab)
         output_layout = QVBoxLayout(output_group)
-        output_layout.setSpacing(6)
+        output_layout.setContentsMargins(6, 4, 6, 6)
+        output_layout.setSpacing(4)
 
+        out_flags_row = QHBoxLayout()
+        out_flags_row.setSpacing(6)
         self.compress_grayscale_checkbox = QCheckBox("Grayscale", output_group)
         self.compress_grayscale_checkbox.toggled.connect(
             self._on_compress_control_changed
         )
-        output_layout.addWidget(self.compress_grayscale_checkbox)
+        out_flags_row.addWidget(self.compress_grayscale_checkbox)
 
         self.compress_universal_jpeg_checkbox = QCheckBox(
-            "Universal JPEG only (legacy viewers)", output_group
+            "Universal JPEG", output_group
+        )
+        self.compress_universal_jpeg_checkbox.setToolTip(
+            "Force JPEG (/DCTDecode) instead of JPEG2000 for legacy viewers."
         )
         self.compress_universal_jpeg_checkbox.toggled.connect(
             self._on_compress_control_changed
         )
-        output_layout.addWidget(self.compress_universal_jpeg_checkbox)
+        out_flags_row.addWidget(self.compress_universal_jpeg_checkbox)
+        output_layout.addLayout(out_flags_row)
 
         self.compress_preserve_first_page_checkbox = QCheckBox(
             "Preserve first page (book cover)", output_group
@@ -796,27 +833,38 @@ class MainWindow(QMainWindow):
         )
         output_layout.addWidget(self.compress_preserve_first_page_checkbox)
 
-        output_layout.addWidget(QLabel("Pages to Compress (optional)", output_group))
+        out_form = QFormLayout()
+        out_form.setContentsMargins(0, 0, 0, 0)
+        out_form.setSpacing(4)
+
         self.compress_page_range_input = QLineEdit(output_group)
         self.compress_page_range_input.setPlaceholderText(
-            "All pages (e.g. 2-49, 110, 115-399)"
+            "All (e.g. 2-49, 110, 115-399)"
         )
         self.compress_page_range_input.setToolTip(
             "Comma-separated pages or ranges; spaces and open bounds allowed "
             "(e.g. -10, 2-49, 110, 115-). Leave blank for all pages."
         )
-        output_layout.addWidget(self.compress_page_range_input)
+        out_form.addRow("Pages:", self.compress_page_range_input)
 
-        comp_hint = QLabel(
-            "Preserves text layers, bookmarks & links. Pages never inflate.",
-            output_group,
+        self.compress_skip_page_range_input = QLineEdit(output_group)
+        self.compress_skip_page_range_input.setPlaceholderText(
+            "None (e.g. 1, 10-15, 200-)"
         )
-        comp_hint.setWordWrap(True)
-        comp_hint.setStyleSheet("color: #666; font-size: 11px;")
-        output_layout.addWidget(comp_hint)
+        self.compress_skip_page_range_input.setToolTip(
+            "Comma-separated pages or ranges to skip (skipped pages stay "
+            "untouched in the output; open bounds like -3 or 200- allowed)."
+        )
+        self.compress_skip_page_range_input.editingFinished.connect(
+            self._on_compress_control_changed
+        )
+        out_form.addRow("Skip:", self.compress_skip_page_range_input)
+        output_layout.addLayout(out_form)
 
         self.compress_button = QPushButton("Compress PDF...", output_group)
-        self.compress_button.setToolTip("Compress PDF (Ctrl+S)")
+        self.compress_button.setToolTip(
+            "Compress PDF (Ctrl+S). Preserves text layers, bookmarks & links."
+        )
         self.compress_button.clicked.connect(self.trigger_compress)
         output_layout.addWidget(self.compress_button)
 
@@ -1011,6 +1059,7 @@ class MainWindow(QMainWindow):
             self.show_mrc_mask_checkbox.setChecked(saved_show_mask)
             self.force_mrc_checkbox.setChecked(saved_force_mrc)
             self.compress_enhance_group.setChecked(saved_cenh_enabled)
+            self._compress_enhance_body.setVisible(saved_cenh_enabled)
             self._apply_compress_enhance_config(cenh_config)
             self._set_active_compress_enhance_preset(restored_cenh_preset)
             self._sync_compress_strategy_visibility()
@@ -1198,6 +1247,7 @@ class MainWindow(QMainWindow):
         self._updating_controls = True
         try:
             self.compress_enhance_group.setChecked(True)
+            self._compress_enhance_body.setVisible(True)
             self._apply_compress_enhance_config(config)
             self._set_active_compress_enhance_preset(preset_name)
         finally:
@@ -1243,6 +1293,7 @@ class MainWindow(QMainWindow):
                     break
 
         raw_range = self.compress_page_range_input.text().strip()
+        raw_skip = self.compress_skip_page_range_input.text().strip()
         return CompressionOptions(
             strategy=self.selected_compress_strategy(),
             preset=self._active_compress_preset,
@@ -1256,6 +1307,7 @@ class MainWindow(QMainWindow):
             grayscale=self.compress_grayscale_checkbox.isChecked(),
             universal_jpeg=self.compress_universal_jpeg_checkbox.isChecked(),
             page_range=raw_range if raw_range else None,
+            skip_page_range=raw_skip if raw_skip else None,
             never_inflate=not self.force_mrc_checkbox.isChecked(),
             preserve_first_page=self.compress_preserve_first_page_checkbox.isChecked(),
             enhancement=self.current_compress_enhancement(),
@@ -1277,22 +1329,27 @@ class MainWindow(QMainWindow):
         title: str,
         on_change: object,
     ) -> tuple[QSlider, QLabel]:
-        """Add a labeled 0-100 percentage slider row to ``parent_layout``."""
-        header = QHBoxLayout()
+        """Add a compact single-row labeled 0-100 percentage slider."""
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
         title_label = QLabel(title)
-        value_label = QLabel("0%")
-        header.addWidget(title_label)
-        header.addStretch(1)
-        header.addWidget(value_label)
-        parent_layout.addLayout(header)
-
+        title_label.setFixedWidth(96)
         slider = QSlider(Qt.Orientation.Horizontal)
         slider.setMinimum(0)
         slider.setMaximum(100)
+        value_label = QLabel("0%")
+        value_label.setFixedWidth(32)
+        value_label.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
         slider.valueChanged.connect(lambda val, lbl=value_label: lbl.setText(f"{val}%"))
         if callable(on_change):
             slider.valueChanged.connect(on_change)
-        parent_layout.addWidget(slider)
+        row.addWidget(title_label)
+        row.addWidget(slider, stretch=1)
+        row.addWidget(value_label)
+        parent_layout.addLayout(row)
         return slider, value_label
 
     def current_config(self) -> EnhancementConfig:
@@ -1376,10 +1433,12 @@ class MainWindow(QMainWindow):
     def current_export_options(self) -> ExportOptions:
         """Build ``ExportOptions`` from the current UI controls."""
         raw_range = self.page_range_input.text().strip()
+        raw_skip = self.skip_page_range_input.text().strip()
         return ExportOptions(
             dpi=self.selected_dpi(),
             enhancement=self.current_config(),
             page_range=raw_range if raw_range else None,
+            skip_page_range=raw_skip if raw_skip else None,
             compression=self.selected_compression(),
             auto_grayscale=self.auto_grayscale_checkbox.isChecked(),
             preserve_first_page=self.preserve_first_page_checkbox.isChecked(),
@@ -1471,7 +1530,9 @@ class MainWindow(QMainWindow):
         self._last_open_dir = str(pdf_path.parent)
         self._current_page_index = 0
         self.page_range_input.clear()
+        self.skip_page_range_input.clear()
         self.compress_page_range_input.clear()
+        self.compress_skip_page_range_input.clear()
 
         self.file_label.setText(pdf_path.name)
         self.setWindowTitle(f"Dark PDF — {pdf_path.name}")
@@ -1490,7 +1551,12 @@ class MainWindow(QMainWindow):
 
         options = self.current_export_options()
         try:
-            parse_page_range(options.page_range, self.page_count)
+            resolve_selected_pages(
+                options.page_range,
+                options.skip_page_range,
+                self.page_count,
+                preserve_first_page=options.preserve_first_page,
+            )
         except ValueError as exc:
             self._show_error("Invalid Page Range", str(exc))
             return False
@@ -1541,7 +1607,12 @@ class MainWindow(QMainWindow):
         opts = options if options is not None else self.current_export_options()
 
         try:
-            parse_page_range(opts.page_range, self.page_count)
+            resolve_selected_pages(
+                opts.page_range,
+                opts.skip_page_range,
+                self.page_count,
+                preserve_first_page=opts.preserve_first_page,
+            )
         except ValueError as exc:
             self._show_error("Invalid Page Range", str(exc))
             return False
@@ -1617,7 +1688,12 @@ class MainWindow(QMainWindow):
 
         options = self.current_compress_options()
         try:
-            parse_page_range(options.page_range, self.page_count)
+            resolve_selected_pages(
+                options.page_range,
+                options.skip_page_range,
+                self.page_count,
+                preserve_first_page=options.preserve_first_page,
+            )
         except ValueError as exc:
             self._show_error("Invalid Page Range", str(exc))
             return False
@@ -1664,7 +1740,12 @@ class MainWindow(QMainWindow):
         opts = options if options is not None else self.current_compress_options()
 
         try:
-            parse_page_range(opts.page_range, self.page_count)
+            resolve_selected_pages(
+                opts.page_range,
+                opts.skip_page_range,
+                self.page_count,
+                preserve_first_page=opts.preserve_first_page,
+            )
         except ValueError as exc:
             self._show_error("Invalid Page Range", str(exc))
             return False
@@ -1817,7 +1898,17 @@ class MainWindow(QMainWindow):
             self._thread_pool.start(comp_worker)
             return
 
-        if (
+        raw_skip = self.skip_page_range_input.text().strip()
+        is_skipped = False
+        if raw_skip and self.page_count > 0:
+            try:
+                is_skipped = self._current_page_index in parse_page_range(
+                    raw_skip, self.page_count
+                )
+            except ValueError:
+                is_skipped = False
+
+        if is_skipped or (
             self.preserve_first_page_checkbox.isChecked()
             and self._current_page_index == 0
             and self.page_count > 1
@@ -1829,8 +1920,9 @@ class MainWindow(QMainWindow):
             self.preview.set_enhanced_image(preserved_rgb, reset_view=False)
             self._update_dpi_display()
             if self._doc is not None and not self.is_exporting:
+                reason = "skipped" if is_skipped else "preserved (book cover)"
                 self.statusBar().showMessage(
-                    f"Page 1 of {len(self._doc)} preserved (book cover)."
+                    f"Page {self._current_page_index + 1} of {len(self._doc)} {reason}."
                 )
             self.preview_updated.emit()
             return
@@ -1963,6 +2055,7 @@ class MainWindow(QMainWindow):
         self.auto_grayscale_checkbox.setEnabled(not busy)
         self.preserve_first_page_checkbox.setEnabled(not busy)
         self.page_range_input.setEnabled(has_doc and not busy)
+        self.skip_page_range_input.setEnabled(has_doc and not busy)
 
         self.compress_button.setEnabled(has_doc and not busy)
         self.compress_strategy_combo.setEnabled(not busy)
@@ -1979,6 +2072,7 @@ class MainWindow(QMainWindow):
         self.compress_universal_jpeg_checkbox.setEnabled(not busy)
         self.compress_preserve_first_page_checkbox.setEnabled(not busy)
         self.compress_page_range_input.setEnabled(has_doc and not busy)
+        self.compress_skip_page_range_input.setEnabled(has_doc and not busy)
 
     def _on_save_shortcut(self) -> None:
         if self.active_mode == "compress":
@@ -2002,7 +2096,8 @@ class MainWindow(QMainWindow):
         if not self._updating_controls and self._doc is not None:
             self._schedule_preview_update(immediate=True)
 
-    def _on_compress_enhance_toggled(self, _checked: bool) -> None:
+    def _on_compress_enhance_toggled(self, checked: bool) -> None:
+        self._compress_enhance_body.setVisible(checked)
         if not self._updating_controls and self._doc is not None:
             self._schedule_preview_update(immediate=True)
 
