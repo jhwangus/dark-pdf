@@ -623,6 +623,9 @@ class MainWindow(QMainWindow):
         export_actions_row.setSpacing(6)
         self.export_button = QPushButton("Export PDF...", export_group)
         self.export_button.setProperty("role", "primary")
+        self.export_button.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed
+        )
         self.export_button.setToolTip(
             "Export enhanced PDF (Ctrl+S). Excluded/skipped pages stay untouched."
         )
@@ -630,13 +633,17 @@ class MainWindow(QMainWindow):
         export_actions_row.addWidget(self.export_button, stretch=1)
 
         self.add_enhance_queue_button = QPushButton("Add to Queue", export_group)
+        self.add_enhance_queue_button.setProperty("role", "secondary")
+        self.add_enhance_queue_button.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed
+        )
         self.add_enhance_queue_button.setToolTip(
             "Add this PDF and its current Enhance settings to the batch queue."
         )
         self.add_enhance_queue_button.clicked.connect(
             lambda _checked=False: self.add_current_to_queue("enhance")
         )
-        export_actions_row.addWidget(self.add_enhance_queue_button)
+        export_actions_row.addWidget(self.add_enhance_queue_button, stretch=1)
         export_layout.addLayout(export_actions_row)
 
         self.export_progress_bar = QProgressBar(export_group)
@@ -945,6 +952,9 @@ class MainWindow(QMainWindow):
         compress_actions_row.setSpacing(6)
         self.compress_button = QPushButton("Compress PDF...", output_group)
         self.compress_button.setProperty("role", "primary")
+        self.compress_button.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed
+        )
         self.compress_button.setToolTip(
             "Compress PDF (Ctrl+S). Preserves text layers, bookmarks & links."
         )
@@ -952,13 +962,17 @@ class MainWindow(QMainWindow):
         compress_actions_row.addWidget(self.compress_button, stretch=1)
 
         self.add_compress_queue_button = QPushButton("Add to Queue", output_group)
+        self.add_compress_queue_button.setProperty("role", "secondary")
+        self.add_compress_queue_button.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed
+        )
         self.add_compress_queue_button.setToolTip(
             "Add this PDF and its current Compress settings to the batch queue."
         )
         self.add_compress_queue_button.clicked.connect(
             lambda _checked=False: self.add_current_to_queue("compress")
         )
-        compress_actions_row.addWidget(self.add_compress_queue_button)
+        compress_actions_row.addWidget(self.add_compress_queue_button, stretch=1)
         output_layout.addLayout(compress_actions_row)
 
         self.compress_progress_bar = QProgressBar(output_group)

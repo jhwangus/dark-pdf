@@ -171,6 +171,29 @@ QPushButton[role="primary"]:disabled {{
     color: #EFF6FF;
 }}
 
+QPushButton[role="secondary"] {{
+    background-color: #EFF6FF;
+    color: #1D4ED8;
+    border: 1px solid #93C5FD;
+    padding: 6px 12px;
+    font-weight: 600;
+}}
+
+QPushButton[role="secondary"]:hover {{
+    background-color: #DBEAFE;
+    border-color: #3B82F6;
+}}
+
+QPushButton[role="secondary"]:pressed {{
+    background-color: #BFDBFE;
+}}
+
+QPushButton[role="secondary"]:disabled {{
+    background-color: #F1F5F9;
+    color: #94A3B8;
+    border-color: #E2E8F0;
+}}
+
 QPushButton[role="danger"] {{
     background-color: #FEF2F2;
     color: #DC2626;
