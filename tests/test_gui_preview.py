@@ -147,6 +147,9 @@ def test_synced_zoom_and_fit_controls(qtbot: QtBot, tmp_path: Path) -> None:
 
     with qtbot.waitSignal(window.preview_updated, timeout=5000):
         window.open_document(pdf_path)
+    # Uncheck default cover preservation so Page 1 responds to presets/sliders.
+    with qtbot.waitSignal(window.preview_updated, timeout=5000):
+        window.preserve_first_page_checkbox.setChecked(False)
 
     initial_zoom = window.preview.original_view.current_zoom()
     assert window.preview.enhanced_view.current_zoom() == pytest.approx(
@@ -182,6 +185,9 @@ def test_presets_sliders_and_toggles_update_preview_asynchronously(
 
     with qtbot.waitSignal(window.preview_updated, timeout=5000):
         window.open_document(pdf_path)
+    # Uncheck default cover preservation so Page 1 responds to presets/sliders.
+    with qtbot.waitSignal(window.preview_updated, timeout=5000):
+        window.preserve_first_page_checkbox.setChecked(False)
 
     # Clicking High Contrast preset updates sliders and refreshes preview.
     with qtbot.waitSignal(window.preview_updated, timeout=5000):
@@ -258,6 +264,8 @@ def test_dpi_headers_dropdown_options_and_low_dpi_preview(
 
     with qtbot.waitSignal(window.preview_updated, timeout=5000):
         assert window.open_document(src)
+    with qtbot.waitSignal(window.preview_updated, timeout=5000):
+        window.preserve_first_page_checkbox.setChecked(False)
 
     page1_dpi = window.current_page_original_dpi
     assert page1_dpi == 300
@@ -312,6 +320,8 @@ def test_prev_10_and_next_10_navigation_clamps_to_document_bounds(
 
     with qtbot.waitSignal(window.preview_updated, timeout=5000):
         assert window.open_document(src)
+    with qtbot.waitSignal(window.preview_updated, timeout=5000):
+        window.preserve_first_page_checkbox.setChecked(False)
 
     assert window.page_spinbox.value() == 1
     assert not window.prev_10_button.isEnabled()

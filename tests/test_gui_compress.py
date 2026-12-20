@@ -66,7 +66,7 @@ def test_compress_tab_live_preview_mask_overlay_and_ctrl_s_export(
 ) -> None:
     """Switching to Compress tab updates preview, mask overlay, and Ctrl+S routing."""
     src = _create_scanned_gui_pdf(tmp_path / "report.pdf", pages=2)
-    expected_default = tmp_path / "report_compressed.pdf"
+    expected_default = tmp_path / "report_mrc.pdf"
     chosen_out = tmp_path / "report_custom_comp.pdf"
 
     window = MainWindow()
@@ -79,11 +79,19 @@ def test_compress_tab_live_preview_mask_overlay_and_ctrl_s_export(
     assert window.preview.enhanced_header_label.text().startswith("Enhanced")
 
     # Switch to Compress tab -> live WYSIWYG compressed preview renders.
+    # Page 1 is preserved by default on multi-page PDFs (book cover).
     with qtbot.waitSignal(window.preview_updated, timeout=8000):
         window.set_active_mode("compress")
 
     assert window.active_mode == "compress"
     assert window.mode_tabs.currentIndex() == 1
+    assert window.compress_preserve_first_page_checkbox.isChecked() is True
+    assert window.last_compress_detail == "Preserved (Cover)"
+
+    # Uncheck "Preserve first page" to preview MRC + mask overlay on Page 1.
+    with qtbot.waitSignal(window.preview_updated, timeout=8000):
+        window.compress_preserve_first_page_checkbox.setChecked(False)
+
     assert window.last_compressed_bytes is not None
     assert window.last_compressed_bytes > 0
     header_text = window.preview.enhanced_header_label.text()
@@ -98,7 +106,7 @@ def test_compress_tab_live_preview_mask_overlay_and_ctrl_s_export(
     assert window.last_enhanced_rgb is not None
     assert not np.array_equal(plain_preview, window.last_enhanced_rgb)
 
-    # Ctrl+S on Compress tab invokes Save As with <name>_compressed.pdf and compresses.
+    # Ctrl+S on Compress tab (MRC strategy) invokes Save As with <name>_mrc.pdf.
     captured_suggested: list[str] = []
 
     def fake_save(
@@ -118,6 +126,20 @@ def test_compress_tab_live_preview_mask_overlay_and_ctrl_s_export(
     assert stats.output_path == chosen_out.resolve()
     assert stats.output_bytes < stats.input_bytes
     assert "%" in window.statusBar().currentMessage()
+
+    # Resolution strategy suggests <name>_compressed.pdf.
+    window.set_selected_compress_strategy("resolution")
+    captured_res_suggested: list[str] = []
+
+    def fake_cancel_save(
+        _parent: object, _caption: str, dir_arg: str, _filter: str
+    ) -> tuple[str, str]:
+        captured_res_suggested.append(dir_arg)
+        return "", ""
+
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", fake_cancel_save)
+    assert window.trigger_compress() is False
+    assert captured_res_suggested == [str(tmp_path / "report_compressed.pdf")]
 
 
 def test_compress_cancellation_cleans_up_temp_files(
@@ -197,6 +219,12 @@ def test_compress_settings_persist_across_sessions(
     w1.compress_grayscale_checkbox.setChecked(True)
     w1.compress_universal_jpeg_checkbox.setChecked(True)
     w1.show_mrc_mask_checkbox.setChecked(True)
+    w1.force_mrc_checkbox.setChecked(True)
+    w1.preserve_first_page_checkbox.setChecked(False)
+    w1.compress_preserve_first_page_checkbox.setChecked(False)
+    assert w1.current_compress_options().never_inflate is False
+    assert w1.current_compress_options().preserve_first_page is False
+    assert w1.current_export_options().preserve_first_page is False
     w1.close()
 
     s2 = QSettings(str(ini_path), QSettings.Format.IniFormat)
@@ -210,7 +238,13 @@ def test_compress_settings_persist_across_sessions(
     assert opts.preset == "sharp-text"
     assert opts.grayscale is True
     assert opts.universal_jpeg is True
+    assert opts.never_inflate is False
+    assert opts.preserve_first_page is False
+    assert w2.current_export_options().preserve_first_page is False
     assert w2.show_mrc_mask_checkbox.isChecked() is True
+    assert w2.force_mrc_checkbox.isChecked() is True
+    assert w2.preserve_first_page_checkbox.isChecked() is False
+    assert w2.compress_preserve_first_page_checkbox.isChecked() is False
     assert w2.resolution_options_group.isVisible() is True
     assert w2.mrc_options_group.isVisible() is False
     w2.close()

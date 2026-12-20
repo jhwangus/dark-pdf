@@ -215,6 +215,8 @@ def test_gui_compression_dropdown_live_quantization_and_kb_readout(
 
     with qtbot.waitSignal(window.preview_updated, timeout=5000):
         assert window.open_document(src)
+    with qtbot.waitSignal(window.preview_updated, timeout=5000):
+        window.preserve_first_page_checkbox.setChecked(False)
 
     assert window.last_estimated_bytes is not None
     match_est = window.last_estimated_bytes

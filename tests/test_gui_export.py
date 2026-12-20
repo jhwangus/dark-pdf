@@ -79,7 +79,8 @@ def test_export_save_as_defaults_name_propagates_dpi_and_page_range(
 
     assert window.selected_dpi() is None
 
-    # Choose 150 DPI and page range "1" (pages 2 and 3 stay untouched).
+    # Choose 150 DPI and page range "1" (uncheck cover preservation to enhance page 1).
+    window.preserve_first_page_checkbox.setChecked(False)
     window.set_selected_dpi(150)
     window.page_range_input.setText("1")
     window.lightness_slider.setValue(60)

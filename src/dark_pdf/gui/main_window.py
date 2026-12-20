@@ -42,7 +42,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from dark_pdf.cli import default_compressed_output_path, default_output_path
+from dark_pdf.cli import (
+    default_compressed_output_path,
+    default_mrc_output_path,
+    default_output_path,
+)
 from dark_pdf.compression import COMPRESSION_LABELS, CompressionMode
 from dark_pdf.compressor import (
     COMPRESS_PRESET_LABELS,
@@ -527,12 +531,24 @@ class MainWindow(QMainWindow):
         self.auto_grayscale_checkbox.toggled.connect(self._on_auto_grayscale_toggled)
         export_layout.addWidget(self.auto_grayscale_checkbox)
 
+        self.preserve_first_page_checkbox = QCheckBox(
+            "Preserve first page (book cover)", export_group
+        )
+        self.preserve_first_page_checkbox.setChecked(True)
+        self.preserve_first_page_checkbox.setToolTip(
+            "Keep page 1 untouched on multi-page PDFs (book covers)."
+        )
+        self.preserve_first_page_checkbox.toggled.connect(
+            self._on_immediate_control_changed
+        )
+        export_layout.addWidget(self.preserve_first_page_checkbox)
+
         export_layout.addWidget(QLabel("Pages to Enhance (optional)", export_group))
         self.page_range_input = QLineEdit(export_group)
         self.page_range_input.setPlaceholderText("All pages (e.g. 2-49, 110, 115-399)")
         self.page_range_input.setToolTip(
-            "Comma-separated pages or ranges; spaces allowed "
-            "(e.g. 2-49, 110, 115-399). Leave blank for all pages."
+            "Comma-separated pages or ranges; spaces and open bounds allowed "
+            "(e.g. -10, 2-49, 110, 115-). Leave blank for all pages."
         )
         export_layout.addWidget(self.page_range_input)
 
@@ -712,6 +728,16 @@ class MainWindow(QMainWindow):
         )
         self.show_mrc_mask_checkbox.toggled.connect(self._on_compress_control_changed)
         mrc_layout.addWidget(self.show_mrc_mask_checkbox)
+
+        self.force_mrc_checkbox = QCheckBox(
+            "Force MRC even if larger", self.mrc_options_group
+        )
+        self.force_mrc_checkbox.setToolTip(
+            "Convert non-photo raster pages to MRC even when larger than the "
+            "original (keeps photo fallback and native vector pages intact)."
+        )
+        self.force_mrc_checkbox.toggled.connect(self._on_compress_control_changed)
+        mrc_layout.addWidget(self.force_mrc_checkbox)
         layout.addWidget(self.mrc_options_group)
 
         # Resolution-specific options.
@@ -758,14 +784,26 @@ class MainWindow(QMainWindow):
         )
         output_layout.addWidget(self.compress_universal_jpeg_checkbox)
 
+        self.compress_preserve_first_page_checkbox = QCheckBox(
+            "Preserve first page (book cover)", output_group
+        )
+        self.compress_preserve_first_page_checkbox.setChecked(True)
+        self.compress_preserve_first_page_checkbox.setToolTip(
+            "Keep page 1 untouched on multi-page PDFs (book covers)."
+        )
+        self.compress_preserve_first_page_checkbox.toggled.connect(
+            self._on_compress_control_changed
+        )
+        output_layout.addWidget(self.compress_preserve_first_page_checkbox)
+
         output_layout.addWidget(QLabel("Pages to Compress (optional)", output_group))
         self.compress_page_range_input = QLineEdit(output_group)
         self.compress_page_range_input.setPlaceholderText(
             "All pages (e.g. 2-49, 110, 115-399)"
         )
         self.compress_page_range_input.setToolTip(
-            "Comma-separated pages or ranges; spaces allowed "
-            "(e.g. 2-49, 110, 115-399). Leave blank for all pages."
+            "Comma-separated pages or ranges; spaces and open bounds allowed "
+            "(e.g. -10, 2-49, 110, 115-). Leave blank for all pages."
         )
         output_layout.addWidget(self.compress_page_range_input)
 
@@ -867,6 +905,9 @@ class MainWindow(QMainWindow):
         saved_auto_gray = _read_bool_setting(
             self._settings, "export/auto_grayscale", True
         )
+        saved_preserve_first = _read_bool_setting(
+            self._settings, "export/preserve_first_page", True
+        )
 
         # Compress tab persisted settings.
         raw_strat = self._settings.value("compress/strategy")
@@ -912,6 +953,12 @@ class MainWindow(QMainWindow):
         saved_show_mask = _read_bool_setting(
             self._settings, "compress/show_mask", False
         )
+        saved_force_mrc = _read_bool_setting(
+            self._settings, "compress/force_mrc", False
+        )
+        saved_comp_preserve_first = _read_bool_setting(
+            self._settings, "compress/preserve_first_page", True
+        )
         saved_cenh_enabled = _read_bool_setting(
             self._settings, "compress/enhance_enabled", False
         )
@@ -948,6 +995,7 @@ class MainWindow(QMainWindow):
             self.set_selected_dpi(saved_dpi)
             self.set_selected_compression(saved_comp)
             self.auto_grayscale_checkbox.setChecked(saved_auto_gray)
+            self.preserve_first_page_checkbox.setChecked(saved_preserve_first)
 
             self._set_combo_by_data(self.compress_strategy_combo, saved_strat)
             self._set_active_compress_preset_indicator(saved_cpreset)
@@ -957,7 +1005,11 @@ class MainWindow(QMainWindow):
             self._set_combo_by_data(self.compress_codec_combo, saved_codec)
             self.compress_grayscale_checkbox.setChecked(saved_comp_gray)
             self.compress_universal_jpeg_checkbox.setChecked(saved_univ_jpeg)
+            self.compress_preserve_first_page_checkbox.setChecked(
+                saved_comp_preserve_first
+            )
             self.show_mrc_mask_checkbox.setChecked(saved_show_mask)
+            self.force_mrc_checkbox.setChecked(saved_force_mrc)
             self.compress_enhance_group.setChecked(saved_cenh_enabled)
             self._apply_compress_enhance_config(cenh_config)
             self._set_active_compress_enhance_preset(restored_cenh_preset)
@@ -990,6 +1042,10 @@ class MainWindow(QMainWindow):
         self._settings.setValue(
             "export/auto_grayscale", self.auto_grayscale_checkbox.isChecked()
         )
+        self._settings.setValue(
+            "export/preserve_first_page",
+            self.preserve_first_page_checkbox.isChecked(),
+        )
 
         comp_opts = self.current_compress_options()
         self._settings.setValue("compress/strategy", comp_opts.strategy)
@@ -1021,6 +1077,13 @@ class MainWindow(QMainWindow):
         self._settings.setValue("compress/universal_jpeg", comp_opts.universal_jpeg)
         self._settings.setValue(
             "compress/show_mask", self.show_mrc_mask_checkbox.isChecked()
+        )
+        self._settings.setValue(
+            "compress/force_mrc", self.force_mrc_checkbox.isChecked()
+        )
+        self._settings.setValue(
+            "compress/preserve_first_page",
+            self.compress_preserve_first_page_checkbox.isChecked(),
         )
         self._settings.setValue(
             "compress/enhance_enabled", self.compress_enhance_group.isChecked()
@@ -1193,6 +1256,8 @@ class MainWindow(QMainWindow):
             grayscale=self.compress_grayscale_checkbox.isChecked(),
             universal_jpeg=self.compress_universal_jpeg_checkbox.isChecked(),
             page_range=raw_range if raw_range else None,
+            never_inflate=not self.force_mrc_checkbox.isChecked(),
+            preserve_first_page=self.compress_preserve_first_page_checkbox.isChecked(),
             enhancement=self.current_compress_enhancement(),
         )
 
@@ -1317,6 +1382,7 @@ class MainWindow(QMainWindow):
             page_range=raw_range if raw_range else None,
             compression=self.selected_compression(),
             auto_grayscale=self.auto_grayscale_checkbox.isChecked(),
+            preserve_first_page=self.preserve_first_page_checkbox.isChecked(),
         )
 
     def _apply_config_to_controls(self, config: EnhancementConfig) -> None:
@@ -1556,10 +1622,14 @@ class MainWindow(QMainWindow):
             self._show_error("Invalid Page Range", str(exc))
             return False
 
-        suggested = default_compressed_output_path(self._document_path)
+        suggested = (
+            default_mrc_output_path(self._document_path)
+            if options.strategy == "mrc"
+            else default_compressed_output_path(self._document_path)
+        )
         selected, _ = QFileDialog.getSaveFileName(
             self,
-            "Save Compressed PDF",
+            "Save MRC PDF" if options.strategy == "mrc" else "Save Compressed PDF",
             str(suggested),
             "PDF Files (*.pdf)",
         )
@@ -1747,6 +1817,24 @@ class MainWindow(QMainWindow):
             self._thread_pool.start(comp_worker)
             return
 
+        if (
+            self.preserve_first_page_checkbox.isChecked()
+            and self._current_page_index == 0
+            and self.page_count > 1
+        ):
+            preserved_rgb = self._current_original_rgb.copy()
+            self._last_enhanced_rgb = preserved_rgb
+            self._last_estimated_bytes = self._current_page_original_bytes
+            self._last_estimated_approx = False
+            self.preview.set_enhanced_image(preserved_rgb, reset_view=False)
+            self._update_dpi_display()
+            if self._doc is not None and not self.is_exporting:
+                self.statusBar().showMessage(
+                    f"Page 1 of {len(self._doc)} preserved (book cover)."
+                )
+            self.preview_updated.emit()
+            return
+
         config = self.current_config()
 
         target_dpi = self.effective_page_dpi()
@@ -1873,6 +1961,7 @@ class MainWindow(QMainWindow):
         self.dpi_combo.setEnabled(not busy)
         self.compression_combo.setEnabled(not busy)
         self.auto_grayscale_checkbox.setEnabled(not busy)
+        self.preserve_first_page_checkbox.setEnabled(not busy)
         self.page_range_input.setEnabled(has_doc and not busy)
 
         self.compress_button.setEnabled(has_doc and not busy)
@@ -1883,10 +1972,12 @@ class MainWindow(QMainWindow):
         self.compress_mask_dpi_combo.setEnabled(not busy)
         self.compress_layer_dpi_combo.setEnabled(not busy)
         self.show_mrc_mask_checkbox.setEnabled(not busy)
+        self.force_mrc_checkbox.setEnabled(not busy)
         self.compress_target_dpi_combo.setEnabled(not busy)
         self.compress_codec_combo.setEnabled(not busy)
         self.compress_grayscale_checkbox.setEnabled(not busy)
         self.compress_universal_jpeg_checkbox.setEnabled(not busy)
+        self.compress_preserve_first_page_checkbox.setEnabled(not busy)
         self.compress_page_range_input.setEnabled(has_doc and not busy)
 
     def _on_save_shortcut(self) -> None:
