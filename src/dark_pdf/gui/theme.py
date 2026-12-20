@@ -316,16 +316,17 @@ QComboBox QAbstractItemView {{
 /* --- Progress Bar --- */
 QProgressBar {{
     background-color: #E2E8F0;
-    border: none;
-    border-radius: 4px;
-    height: 10px;
+    border: 1px solid #CBD5E1;
+    border-radius: 5px;
+    min-height: 16px;
     text-align: center;
-    font-size: 10px;
-    color: #1E293B;
+    font-size: 11px;
+    font-weight: 600;
+    color: #0F172A;
 }}
 
 QProgressBar::chunk {{
-    background-color: #2563EB;
+    background-color: #93C5FD;
     border-radius: 4px;
 }}
 
