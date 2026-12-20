@@ -130,7 +130,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="dark-pdf",
         description="Lighten PDF page backgrounds and darken text.",
-        epilog=("Tip: Subcommands include 'compress', 'mrc', 'inspect', and 'batch'."),
+        epilog=(
+            "Subcommands: compress, mrc, inspect, batch. "
+            "Run 'dark-pdf <subcommand> --help' (e.g. 'dark-pdf batch --help') "
+            "for subcommand options."
+        ),
     )
     parser.add_argument(
         "input",
