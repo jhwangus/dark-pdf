@@ -75,6 +75,9 @@ class ExportOptions:
             When provided, only those pages are enhanced while all other pages
             remain untouched in the exported document. ``None`` or blank means
             enhance all pages.
+        skip_page_range: Optional 1-based page range expression to exclude from
+            enhancement (e.g., ``"1, 10-15, 200-"``). Skipped pages remain
+            untouched in the exported document.
         compression: Output image compression mode (default ``"match"``).
         auto_grayscale: When ``True``, automatically encode monochrome pages as
             1-channel grayscale even when ``enhancement.grayscale`` is ``False``.
@@ -88,6 +91,7 @@ class ExportOptions:
     dpi: int | None = None
     enhancement: EnhancementConfig = field(default_factory=EnhancementConfig)
     page_range: str | None = None
+    skip_page_range: str | None = None
     compression: CompressionMode = "match"
     auto_grayscale: bool = True
     discard_if_larger: bool = False
@@ -185,6 +189,33 @@ def parse_page_range(spec: str | None, page_count: int) -> frozenset[int]:
             selected.add(page_num - 1)
 
     return frozenset(selected)
+
+
+def resolve_selected_pages(
+    page_range: str | None,
+    skip_page_range: str | None,
+    page_count: int,
+    *,
+    preserve_first_page: bool = False,
+) -> frozenset[int]:
+    """Compute final 0-based page indices to process after skip/cover rules.
+
+    Args:
+        page_range: Optional 1-based include range (``None``/blank = all pages).
+        skip_page_range: Optional 1-based exclude range (``None``/blank = none).
+        page_count: Total number of pages in the document.
+        preserve_first_page: When ``True`` and ``page_count > 1``, exclude page 1.
+
+    Returns:
+        Frozen set of 0-based page indices to process.
+    """
+    selected = parse_page_range(page_range, page_count)
+    if skip_page_range is not None and skip_page_range.strip():
+        skipped = parse_page_range(skip_page_range, page_count)
+        selected = selected - skipped
+    if preserve_first_page and page_count > 1:
+        selected = selected - {0}
+    return selected
 
 
 def _parse_positive_int(raw: str, full_spec: str) -> int:
@@ -826,9 +857,12 @@ def enhance_pdf_with_result(
     tmp_path: Path | None = None
     try:
         total_pages = len(src_doc)
-        pages_to_enhance = parse_page_range(opts.page_range, total_pages)
-        if opts.preserve_first_page and total_pages > 1:
-            pages_to_enhance = pages_to_enhance - {0}
+        pages_to_enhance = resolve_selected_pages(
+            opts.page_range,
+            opts.skip_page_range,
+            total_pages,
+            preserve_first_page=opts.preserve_first_page,
+        )
         _check_cancelled(is_cancelled)
 
         dst.parent.mkdir(parents=True, exist_ok=True)

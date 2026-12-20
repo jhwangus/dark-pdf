@@ -57,6 +57,7 @@ from dark_pdf.pipeline import (
     open_pdf,
     parse_page_range,
     render_page_rgb,
+    resolve_selected_pages,
 )
 
 CompressionStrategy = Literal["mrc", "resolution"]
@@ -160,6 +161,9 @@ class CompressionOptions:
             universal JPEG (``/DCTDecode``) for continuous-tone layers.
         page_range: Optional 1-based page range expression (e.g., ``"2-49"``).
             Excluded pages remain untouched in the output PDF.
+        skip_page_range: Optional 1-based page range expression to exclude from
+            compression (e.g., ``"1, 10-15, 200-"``). Skipped pages remain
+            untouched in the output PDF.
         never_inflate: When ``True``, keep any original page untouched if its
             compressed representation would be larger (except when ``grayscale``
             explicitly converts a color page or ``enhancement`` is active).
@@ -192,6 +196,7 @@ class CompressionOptions:
     grayscale: bool = False
     universal_jpeg: bool = False
     page_range: str | None = None
+    skip_page_range: str | None = None
     never_inflate: bool = True
     discard_if_larger: bool = False
     max_output_ratio: float | None = None
@@ -1194,9 +1199,12 @@ def compress_pdf(
 
     try:
         total_pages = len(src_doc)
-        pages_to_compress = parse_page_range(opts.page_range, total_pages)
-        if opts.preserve_first_page and total_pages > 1:
-            pages_to_compress = pages_to_compress - {0}
+        pages_to_compress = resolve_selected_pages(
+            opts.page_range,
+            opts.skip_page_range,
+            total_pages,
+            preserve_first_page=opts.preserve_first_page,
+        )
         _check_cancelled(is_cancelled)
 
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -1695,6 +1703,21 @@ def preview_compress_page(
                 detail_label="Preserved (Cover)",
                 has_mrc_mask=False,
             )
+
+        if options.skip_page_range and options.skip_page_range.strip():
+            try:
+                skipped = parse_page_range(options.skip_page_range, len(src_doc))
+            except ValueError:
+                skipped = frozenset()
+            if page_index in skipped:
+                rendered = render_page_rgb(src_page, dpi=preview_dpi)
+                return CompressionPreviewResult(
+                    preview_rgb=rendered,
+                    compressed_bytes=orig_bytes or 0,
+                    original_bytes=orig_bytes,
+                    detail_label="Skipped",
+                    has_mrc_mask=False,
+                )
 
         page_kind = classify_page(src_doc, src_page)
         orig_dpi = detect_page_original_dpi(src_page)

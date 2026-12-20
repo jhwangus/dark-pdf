@@ -1110,3 +1110,16 @@ def test_preserve_photo_pages_keeps_photo_verbatim_while_converting_text(
     with pymupdf.open(cli_out) as cdoc:
         cli_photo_stream = cdoc.xref_stream_raw(cdoc[1].get_images(full=True)[0][0])
         assert cli_photo_stream == orig_photo_stream
+
+    # CLI `dark-pdf mrc --skip-pages` leaves skipped pages untouched.
+    multi_src = _create_flat_scanned_text_pdf(tmp_path / "skip_cli.pdf", pages=4)
+    skip_out = tmp_path / "skip_cli_out.pdf"
+    assert (
+        main(["mrc", str(multi_src), "-o", str(skip_out), "--skip-pages", "1, 3-"]) == 0
+    )
+    with pymupdf.open(skip_out) as sdoc:
+        assert len(sdoc) == 4
+        assert is_mrc_page(sdoc, sdoc[0]) is False
+        assert is_mrc_page(sdoc, sdoc[1]) is True
+        assert is_mrc_page(sdoc, sdoc[2]) is False
+        assert is_mrc_page(sdoc, sdoc[3]) is False

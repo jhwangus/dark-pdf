@@ -23,6 +23,7 @@ from dark_pdf.pipeline import (
     detect_page_original_dpi,
     enhance_pdf,
     parse_page_range,
+    resolve_selected_pages,
 )
 
 
@@ -364,6 +365,13 @@ def test_parse_page_range_validation() -> None:
     ):
         with pytest.raises(ValueError):
             parse_page_range(bad_spec, 5)
+
+    # resolve_selected_pages combines include, skip, and preserve_first_page.
+    assert resolve_selected_pages(None, "2-3, 5", 5) == frozenset({0, 3})
+    assert resolve_selected_pages("2-", "4-", 5) == frozenset({1, 2})
+    assert resolve_selected_pages(None, "3", 5, preserve_first_page=True) == frozenset(
+        {1, 3, 4}
+    )
 
 
 def test_encrypted_pdf_authentication_and_unlocked_export(tmp_path: Path) -> None:

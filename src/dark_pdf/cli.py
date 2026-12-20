@@ -217,8 +217,18 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help=(
-            "1-based page range to enhance (e.g., '2-4, 7'). "
+            "1-based page range to enhance (e.g., '2-4, 7', '-10', '2-'). "
             "Excluded pages stay untouched in the output PDF."
+        ),
+    )
+    parser.add_argument(
+        "--skip-pages",
+        dest="skip_page_range",
+        type=str,
+        default=None,
+        help=(
+            "1-based page range to skip (e.g., '1, 10-15, 200-'). "
+            "Skipped pages stay untouched in the output PDF."
         ),
     )
     parser.add_argument(
@@ -422,8 +432,18 @@ def build_compress_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help=(
-            "1-based page range to compress (e.g., '2-49'). "
+            "1-based page range to compress (e.g., '2-49', '-10', '2-'). "
             "Excluded pages stay untouched in the output PDF."
+        ),
+    )
+    parser.add_argument(
+        "--skip-pages",
+        dest="skip_page_range",
+        type=str,
+        default=None,
+        help=(
+            "1-based page range to skip (e.g., '1, 10-15, 200-'). "
+            "Skipped pages stay untouched in the output PDF."
         ),
     )
     parser.add_argument(
@@ -574,8 +594,18 @@ def build_mrc_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help=(
-            "1-based page range to convert (e.g., '2-49'). "
+            "1-based page range to convert (e.g., '2-49', '-10', '2-'). "
             "Excluded pages stay untouched in the output PDF."
+        ),
+    )
+    parser.add_argument(
+        "--skip-pages",
+        dest="skip_page_range",
+        type=str,
+        default=None,
+        help=(
+            "1-based page range to skip (e.g., '1, 10-15, 200-'). "
+            "Skipped pages stay untouched in the output PDF."
         ),
     )
     parser.add_argument(
@@ -688,6 +718,7 @@ def _run_compress_cli(argv: Sequence[str]) -> int:
             grayscale=bool(args.grayscale),
             universal_jpeg=bool(args.universal_jpeg),
             page_range=args.page_range,
+            skip_page_range=args.skip_page_range,
             never_inflate=not bool(args.force_mrc),
             discard_if_larger=bool(args.discard_if_larger),
             preserve_first_page=bool(args.preserve_first_page),
@@ -741,6 +772,7 @@ def _run_mrc_cli(argv: Sequence[str]) -> int:
             grayscale=bool(args.grayscale),
             universal_jpeg=bool(args.universal_jpeg),
             page_range=args.page_range,
+            skip_page_range=args.skip_page_range,
             never_inflate=not bool(args.force_mrc),
             discard_if_larger=bool(args.discard_if_larger),
             preserve_first_page=bool(args.preserve_first_page),
@@ -1152,6 +1184,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             dpi=args.dpi,
             enhancement=config,
             page_range=args.page_range,
+            skip_page_range=args.skip_page_range,
             compression=compression,
             auto_grayscale=bool(args.auto_grayscale),
             discard_if_larger=bool(args.discard_if_larger),

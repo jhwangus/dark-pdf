@@ -77,8 +77,8 @@ Writes `<input>_enhanced.pdf` by default.
 # Standard scan cleanup at original DPI
 dark-pdf scan.pdf --preset standard-scan
 
-# Custom sliders, shadow flattening, specific/open-ended pages, discard if output grows
-dark-pdf scan.pdf --lightness 0.5 --darkness 0.6 --flatten-shadows --pages "-10, 20-49, 115-" --discard-if-larger
+# Custom sliders, shadow flattening, specific/open-ended/skipped pages, discard if larger
+dark-pdf scan.pdf --lightness 0.5 --darkness 0.6 --flatten-shadows --pages "-10, 20-49, 115-" --skip-pages "1, 25" --discard-if-larger
 ```
 
 ### 2. Convert Non-MRC Scans to MRC (`dark-pdf mrc <input>`)
@@ -89,8 +89,8 @@ Writes `<input>_mrc.pdf` by default.
 # Convert flat raster scan to balanced MRC
 dark-pdf mrc scan.pdf
 
-# Clean up dark/yellowed paper and convert to MRC, keeping only if smaller
-dark-pdf mrc scan.pdf --enhance-preset standard-scan --discard-if-larger
+# Clean up dark/yellowed paper and convert to MRC, skipping pages 1 and 10-12
+dark-pdf mrc scan.pdf --enhance-preset standard-scan --skip-pages "1, 10-12" --discard-if-larger
 
 # Force MRC conversion on non-photo raster pages even if a page grows
 dark-pdf mrc scan.pdf --preset original --force-mrc
