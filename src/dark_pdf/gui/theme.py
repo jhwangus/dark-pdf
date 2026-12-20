@@ -47,7 +47,7 @@ QTabBar::tab {{
     border-bottom: none;
     border-top-left-radius: 7px;
     border-top-right-radius: 7px;
-    padding: 6px 16px;
+    padding: 6px 12px;
     margin-right: 3px;
     font-weight: 500;
 }}
@@ -304,6 +304,32 @@ QProgressBar {{
 QProgressBar::chunk {{
     background-color: #2563EB;
     border-radius: 4px;
+}}
+
+/* --- Queue List --- */
+QListWidget {{
+    background-color: #FFFFFF;
+    color: #1E293B;
+    border: 1px solid #DCE2EC;
+    border-radius: 6px;
+    padding: 2px;
+    outline: none;
+}}
+
+QListWidget::item {{
+    padding: 5px 6px;
+    border-bottom: 1px solid #EEF2F7;
+    border-radius: 4px;
+}}
+
+QListWidget::item:hover {{
+    background-color: #F8FAFC;
+}}
+
+QListWidget::item:selected {{
+    background-color: #EFF6FF;
+    color: #1D4ED8;
+    border: 1px solid #93C5FD;
 }}
 
 QLabel[role="preview-header"] {{

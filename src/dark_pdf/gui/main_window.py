@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 
 import numpy as np
 import pymupdf
@@ -30,6 +30,8 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QProgressBar,
@@ -68,10 +70,19 @@ from dark_pdf.enhancer import (
     RGBImage,
 )
 from dark_pdf.gui.preview_pane import SideBySidePreview
+from dark_pdf.gui.queue_model import (
+    STATUS_BADGES,
+    QueueJob,
+    QueueJobMode,
+    QueueJobStatus,
+    load_queue_json,
+    save_queue_json,
+)
 from dark_pdf.gui.theme import apply_modern_theme
 from dark_pdf.gui.workers import (
     PdfCompressWorker,
     PdfExportWorker,
+    PdfQueueWorker,
     PreviewCompressionWorker,
     PreviewEnhancementWorker,
 )
@@ -220,6 +231,9 @@ class MainWindow(QMainWindow):
     compress_finished = Signal(object)
     compress_cancelled = Signal()
     compress_failed = Signal(str)
+    queue_job_started = Signal(int)
+    queue_job_finished = Signal(int, str, str)
+    queue_finished = Signal(int, int, int, int)
 
     def __init__(
         self,
@@ -260,6 +274,11 @@ class MainWindow(QMainWindow):
         self._updating_controls: bool = False
         self._active_export_worker: PdfExportWorker | None = None
         self._active_compress_worker: PdfCompressWorker | None = None
+        self._active_queue_worker: PdfQueueWorker | None = None
+        self._last_edit_mode: WindowMode = "enhance"
+        self._queue_jobs: list[QueueJob] = []
+        self._queue_run_total: int = 0
+        self._queue_run_completed: int = 0
         self._active_preview_workers: dict[
             int, PreviewEnhancementWorker | PreviewCompressionWorker
         ] = {}
@@ -328,14 +347,29 @@ class MainWindow(QMainWindow):
         return self._active_compress_worker is not None
 
     @property
+    def is_running_queue(self) -> bool:
+        """Return ``True`` while a background batch queue run is active."""
+        return self._active_queue_worker is not None
+
+    @property
     def is_busy(self) -> bool:
-        """Return ``True`` while either background export or compression is running."""
-        return self.is_exporting or self.is_compressing
+        """Return ``True`` while export, compression, or queue run is active."""
+        return self.is_exporting or self.is_compressing or self.is_running_queue
+
+    @property
+    def queue_jobs(self) -> list[QueueJob]:
+        """Return a shallow copy of the current batch queue jobs."""
+        return list(self._queue_jobs)
 
     @property
     def active_mode(self) -> WindowMode:
-        """Return ``"compress"`` when the Compress tab is active, else ``"enhance"``."""
-        return "compress" if self.mode_tabs.currentIndex() == 1 else "enhance"
+        """Return ``"compress"`` or ``"enhance"`` for the active/last edit tab."""
+        idx = self.mode_tabs.currentIndex()
+        if idx == 1:
+            return "compress"
+        if idx == 0:
+            return "enhance"
+        return self._last_edit_mode
 
     @property
     def last_compressed_bytes(self) -> int | None:
@@ -441,15 +475,17 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Ready — open or drop a PDF file.")
 
     def _build_sidebar(self) -> QWidget:
-        """Build tabbed Enhance | Compress sidebar controls."""
+        """Build tabbed Enhance | Compress | Queue sidebar controls."""
         self.mode_tabs = QTabWidget(self)
         self.mode_tabs.setFixedWidth(325)
 
         enhance_tab = self._build_enhance_tab()
         compress_tab = self._build_compress_tab()
+        queue_tab = self._build_queue_tab()
 
         self.mode_tabs.addTab(enhance_tab, "Enhance")
         self.mode_tabs.addTab(compress_tab, "Compress")
+        self.mode_tabs.addTab(queue_tab, "Queue (0)")
         self.mode_tabs.currentChanged.connect(self._on_mode_tab_changed)
         return self.mode_tabs
 
@@ -583,13 +619,25 @@ class MainWindow(QMainWindow):
         )
         export_layout.addWidget(self.preserve_first_page_checkbox)
 
+        export_actions_row = QHBoxLayout()
+        export_actions_row.setSpacing(6)
         self.export_button = QPushButton("Export PDF...", export_group)
         self.export_button.setProperty("role", "primary")
         self.export_button.setToolTip(
             "Export enhanced PDF (Ctrl+S). Excluded/skipped pages stay untouched."
         )
         self.export_button.clicked.connect(self.trigger_export)
-        export_layout.addWidget(self.export_button)
+        export_actions_row.addWidget(self.export_button, stretch=1)
+
+        self.add_enhance_queue_button = QPushButton("Add to Queue", export_group)
+        self.add_enhance_queue_button.setToolTip(
+            "Add this PDF and its current Enhance settings to the batch queue."
+        )
+        self.add_enhance_queue_button.clicked.connect(
+            lambda _checked=False: self.add_current_to_queue("enhance")
+        )
+        export_actions_row.addWidget(self.add_enhance_queue_button)
+        export_layout.addLayout(export_actions_row)
 
         self.export_progress_bar = QProgressBar(export_group)
         self.export_progress_bar.setMinimum(0)
@@ -893,13 +941,25 @@ class MainWindow(QMainWindow):
         out_form.addRow("Skip:", self.compress_skip_page_range_input)
         output_layout.addLayout(out_form)
 
+        compress_actions_row = QHBoxLayout()
+        compress_actions_row.setSpacing(6)
         self.compress_button = QPushButton("Compress PDF...", output_group)
         self.compress_button.setProperty("role", "primary")
         self.compress_button.setToolTip(
             "Compress PDF (Ctrl+S). Preserves text layers, bookmarks & links."
         )
         self.compress_button.clicked.connect(self.trigger_compress)
-        output_layout.addWidget(self.compress_button)
+        compress_actions_row.addWidget(self.compress_button, stretch=1)
+
+        self.add_compress_queue_button = QPushButton("Add to Queue", output_group)
+        self.add_compress_queue_button.setToolTip(
+            "Add this PDF and its current Compress settings to the batch queue."
+        )
+        self.add_compress_queue_button.clicked.connect(
+            lambda _checked=False: self.add_current_to_queue("compress")
+        )
+        compress_actions_row.addWidget(self.add_compress_queue_button)
+        output_layout.addLayout(compress_actions_row)
 
         self.compress_progress_bar = QProgressBar(output_group)
         self.compress_progress_bar.setMinimum(0)
@@ -916,6 +976,143 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(output_group)
         layout.addStretch(1)
+        return tab
+
+    def _build_queue_tab(self) -> QWidget:
+        """Build batch Queue tab for staging and executing multiple PDFs."""
+        tab = QWidget(self)
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(5, 5, 5, 5)
+        layout.setSpacing(6)
+
+        # Queued books list & item actions.
+        list_group = QGroupBox("Queued Books", tab)
+        list_layout = QVBoxLayout(list_group)
+        list_layout.setContentsMargins(6, 4, 6, 6)
+        list_layout.setSpacing(5)
+
+        self.queue_list = QListWidget(list_group)
+        self.queue_list.setWordWrap(True)
+        self.queue_list.setToolTip(
+            "Single-click to select; double-click to load and tweak settings."
+        )
+        self.queue_list.itemDoubleClicked.connect(
+            lambda _item: self.edit_selected_queue_job()
+        )
+        self.queue_list.currentRowChanged.connect(
+            lambda _row: self._update_queue_controls()
+        )
+        list_layout.addWidget(self.queue_list, stretch=1)
+
+        item_actions_row = QHBoxLayout()
+        item_actions_row.setSpacing(4)
+        self.queue_edit_button = QPushButton("Edit", list_group)
+        self.queue_edit_button.setToolTip(
+            "Load the selected PDF and its queued settings into Enhance/Compress."
+        )
+        self.queue_edit_button.clicked.connect(self.edit_selected_queue_job)
+        item_actions_row.addWidget(self.queue_edit_button)
+
+        self.queue_remove_button = QPushButton("Remove", list_group)
+        self.queue_remove_button.setToolTip("Remove the selected job from the queue.")
+        self.queue_remove_button.clicked.connect(self.remove_selected_queue_job)
+        item_actions_row.addWidget(self.queue_remove_button)
+
+        self.queue_clear_done_button = QPushButton("Clear Done", list_group)
+        self.queue_clear_done_button.setToolTip(
+            "Remove completed and discarded jobs from the queue."
+        )
+        self.queue_clear_done_button.clicked.connect(self.clear_done_queue_jobs)
+        item_actions_row.addWidget(self.queue_clear_done_button)
+
+        self.queue_clear_all_button = QPushButton("Clear", list_group)
+        self.queue_clear_all_button.setToolTip("Remove all jobs from the queue.")
+        self.queue_clear_all_button.clicked.connect(self.clear_queue)
+        item_actions_row.addWidget(self.queue_clear_all_button)
+        list_layout.addLayout(item_actions_row)
+
+        io_row = QHBoxLayout()
+        io_row.setSpacing(6)
+        self.queue_save_button = QPushButton("Save Queue...", list_group)
+        self.queue_save_button.setToolTip(
+            "Save the queue to a JSON file (passwords are never saved)."
+        )
+        self.queue_save_button.clicked.connect(self._on_save_queue_clicked)
+        io_row.addWidget(self.queue_save_button)
+
+        self.queue_load_button = QPushButton("Load Queue...", list_group)
+        self.queue_load_button.setToolTip("Load queued jobs from a JSON file.")
+        self.queue_load_button.clicked.connect(self._on_load_queue_clicked)
+        io_row.addWidget(self.queue_load_button)
+        list_layout.addLayout(io_row)
+
+        layout.addWidget(list_group, stretch=1)
+
+        # Execution options & controls.
+        run_group = QGroupBox("Batch Run", tab)
+        run_layout = QVBoxLayout(run_group)
+        run_layout.setContentsMargins(6, 4, 6, 6)
+        run_layout.setSpacing(5)
+
+        guard_row = QHBoxLayout()
+        guard_row.setSpacing(6)
+        self.queue_discard_checkbox = QCheckBox("Discard if >", run_group)
+        self.queue_discard_checkbox.setChecked(True)
+        self.queue_discard_checkbox.setToolTip(
+            "Discard output if its size exceeds this percentage of the original PDF."
+        )
+        guard_row.addWidget(self.queue_discard_checkbox)
+
+        self.queue_max_size_spinbox = QSpinBox(run_group)
+        self.queue_max_size_spinbox.setRange(10, 150)
+        self.queue_max_size_spinbox.setValue(80)
+        self.queue_max_size_spinbox.setSuffix("%")
+        self.queue_max_size_spinbox.setButtonSymbols(
+            QAbstractSpinBox.ButtonSymbols.NoButtons
+        )
+        self.queue_max_size_spinbox.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.queue_max_size_spinbox.setFixedWidth(58)
+        self.queue_discard_checkbox.toggled.connect(
+            lambda checked: self.queue_max_size_spinbox.setEnabled(
+                checked and not self.is_busy
+            )
+        )
+        guard_row.addWidget(self.queue_max_size_spinbox)
+
+        guard_hint = QLabel("of original", run_group)
+        guard_row.addWidget(guard_hint)
+        guard_row.addStretch(1)
+        run_layout.addLayout(guard_row)
+
+        self.queue_run_button = QPushButton("Run Queue", run_group)
+        self.queue_run_button.setProperty("role", "primary")
+        self.queue_run_button.setToolTip(
+            "Execute all pending, failed, or canceled jobs sequentially."
+        )
+        self.queue_run_button.clicked.connect(
+            lambda _checked=False: self.trigger_run_queue()
+        )
+        run_layout.addWidget(self.queue_run_button)
+
+        self.queue_status_label = QLabel("", run_group)
+        self.queue_status_label.setWordWrap(True)
+        self.queue_status_label.hide()
+        run_layout.addWidget(self.queue_status_label)
+
+        self.queue_progress_bar = QProgressBar(run_group)
+        self.queue_progress_bar.setMinimum(0)
+        self.queue_progress_bar.setMaximum(100)
+        self.queue_progress_bar.setValue(0)
+        self.queue_progress_bar.hide()
+        run_layout.addWidget(self.queue_progress_bar)
+
+        self.queue_cancel_button = QPushButton("Cancel Queue", run_group)
+        self.queue_cancel_button.setProperty("role", "danger")
+        self.queue_cancel_button.clicked.connect(self.cancel_queue)
+        self.queue_cancel_button.hide()
+        run_layout.addWidget(self.queue_cancel_button)
+
+        layout.addWidget(run_group)
         return tab
 
     def _setup_shortcuts(self) -> None:
@@ -1853,6 +2050,499 @@ class MainWindow(QMainWindow):
         self._show_error("Compression Failed", message)
         self.compress_failed.emit(message)
 
+    # ------------------------------------------------------------------
+    # Batch Queue management & execution
+    # ------------------------------------------------------------------
+
+    def _find_queue_index(self, input_path: Path) -> int | None:
+        """Return index of existing queued job matching ``input_path``, or ``None``."""
+        target = input_path.resolve()
+        for idx, job in enumerate(self._queue_jobs):
+            if job.input_path.resolve() == target:
+                return idx
+        return None
+
+    def _sync_queue_add_buttons(self) -> None:
+        """Toggle Add/Update Queue button labels based on whether open PDF is queued."""
+        is_queued = (
+            self._document_path is not None
+            and self._find_queue_index(self._document_path) is not None
+        )
+        label = "Update Queue" if is_queued else "Add to Queue"
+        self.add_enhance_queue_button.setText(label)
+        self.add_compress_queue_button.setText(label)
+
+    def _refresh_queue_list(self, *, select_row: int | None = None) -> None:
+        """Rebuild the Queue QListWidget items and update the Queue tab badge."""
+        prev_row = (
+            select_row if select_row is not None else self.queue_list.currentRow()
+        )
+        self.queue_list.blockSignals(True)
+        try:
+            self.queue_list.clear()
+            for job in self._queue_jobs:
+                badge = STATUS_BADGES.get(job.status, job.status)
+                line1 = f"{job.input_path.name}  [{badge}]"
+                line2 = job.detail if job.detail else job.summary_line()
+                item = QListWidgetItem(f"{line1}\n{line2}")
+                item.setToolTip(job.tooltip_text())
+                self.queue_list.addItem(item)
+            if self._queue_jobs and 0 <= prev_row < len(self._queue_jobs):
+                self.queue_list.setCurrentRow(prev_row)
+        finally:
+            self.queue_list.blockSignals(False)
+
+        self.mode_tabs.setTabText(2, f"Queue ({len(self._queue_jobs)})")
+        self._sync_queue_add_buttons()
+        self._update_queue_controls()
+
+    def _update_queue_controls(self) -> None:
+        """Sync enabled state of Queue tab controls with selection and busy state."""
+        busy = self.is_busy
+        has_jobs = bool(self._queue_jobs)
+        has_sel = 0 <= self.queue_list.currentRow() < len(self._queue_jobs)
+        has_runnable = any(job.is_runnable for job in self._queue_jobs)
+        has_done = any(job.status in ("done", "discarded") for job in self._queue_jobs)
+
+        self.queue_list.setEnabled(not busy)
+        self.queue_edit_button.setEnabled(has_sel and not busy)
+        self.queue_remove_button.setEnabled(has_sel and not busy)
+        self.queue_clear_done_button.setEnabled(has_done and not busy)
+        self.queue_clear_all_button.setEnabled(has_jobs and not busy)
+        self.queue_save_button.setEnabled(has_jobs and not busy)
+        self.queue_load_button.setEnabled(not busy)
+        self.queue_discard_checkbox.setEnabled(not busy)
+        self.queue_max_size_spinbox.setEnabled(
+            self.queue_discard_checkbox.isChecked() and not busy
+        )
+        self.queue_run_button.setEnabled(has_runnable and not busy)
+
+    def add_current_to_queue(self, mode: QueueJobMode | None = None) -> bool:
+        """Add or update the currently open PDF in the batch queue.
+
+        Args:
+            mode: Explicit ``"enhance"`` or ``"compress"`` mode, or ``None`` to
+                use :attr:`active_mode`.
+
+        Returns:
+            ``True`` if the job was added or updated, ``False`` on validation
+            error or when no document is open.
+        """
+        if self._document_path is None or self._doc is None or self.is_busy:
+            return False
+
+        target_mode: QueueJobMode = mode if mode is not None else self.active_mode
+        if target_mode == "enhance":
+            export_opts = self.current_export_options()
+            try:
+                resolve_selected_pages(
+                    export_opts.page_range,
+                    export_opts.skip_page_range,
+                    self.page_count,
+                    preserve_first_page=export_opts.preserve_first_page,
+                )
+            except ValueError as exc:
+                self._show_error("Invalid Page Range", str(exc))
+                return False
+            output_path = default_output_path(self._document_path)
+            job = QueueJob(
+                input_path=self._document_path,
+                output_path=output_path,
+                mode="enhance",
+                export_options=export_opts,
+                password=self._document_password,
+            )
+        else:
+            comp_opts = self.current_compress_options()
+            try:
+                resolve_selected_pages(
+                    comp_opts.page_range,
+                    comp_opts.skip_page_range,
+                    self.page_count,
+                    preserve_first_page=comp_opts.preserve_first_page,
+                )
+            except ValueError as exc:
+                self._show_error("Invalid Page Range", str(exc))
+                return False
+            output_path = (
+                default_mrc_output_path(self._document_path)
+                if comp_opts.strategy == "mrc"
+                else default_compressed_output_path(self._document_path)
+            )
+            job = QueueJob(
+                input_path=self._document_path,
+                output_path=output_path,
+                mode="compress",
+                compression_options=comp_opts,
+                password=self._document_password,
+            )
+
+        existing_idx = self._find_queue_index(self._document_path)
+        if existing_idx is not None:
+            self._queue_jobs[existing_idx] = job
+            self._refresh_queue_list(select_row=existing_idx)
+            self.statusBar().showMessage(
+                f"Updated queued job for {self._document_path.name} "
+                f"({job.summary_line()})."
+            )
+        else:
+            self._queue_jobs.append(job)
+            self._refresh_queue_list(select_row=len(self._queue_jobs) - 1)
+            self.statusBar().showMessage(
+                f"Added {self._document_path.name} to queue "
+                f"({len(self._queue_jobs)} total)."
+            )
+        return True
+
+    def _apply_enhance_options_to_ui(self, opts: ExportOptions) -> None:
+        """Restore Enhance tab controls from ``opts`` without extra preview runs."""
+        self._apply_config_to_controls(opts.enhancement)
+        matched_preset: PresetName | None = None
+        for key, preset_cfg in PRESETS.items():
+            if preset_cfg == opts.enhancement:
+                matched_preset = key
+                break
+        self._set_active_preset_indicator(matched_preset)
+
+        self._updating_controls = True
+        try:
+            self.set_selected_dpi(opts.dpi)
+            self.set_selected_compression(opts.compression)
+            self.auto_grayscale_checkbox.setChecked(opts.auto_grayscale)
+            self.preserve_first_page_checkbox.setChecked(opts.preserve_first_page)
+            self.page_range_input.setText(opts.page_range or "")
+            self.skip_page_range_input.setText(opts.skip_page_range or "")
+        finally:
+            self._updating_controls = False
+
+    def _apply_compress_options_to_ui(self, opts: CompressionOptions) -> None:
+        """Restore Compress tab controls from ``opts`` without extra preview runs."""
+        self._updating_controls = True
+        try:
+            self._set_combo_by_data(self.compress_strategy_combo, opts.strategy)
+            self._set_active_compress_preset_indicator(opts.preset)
+
+            if opts.keep_original_mask_dpi:
+                mask_data: int | str | None = _ORIGINAL_DPI_SETTING
+            else:
+                mask_data = opts.mask_dpi
+            self._set_combo_by_data(self.compress_mask_dpi_combo, mask_data)
+
+            if opts.keep_original_layer_dpi:
+                layer_data: int | str | None = _ORIGINAL_DPI_SETTING
+            else:
+                layer_data = opts.layer_dpi
+            self._set_combo_by_data(self.compress_layer_dpi_combo, layer_data)
+
+            if opts.keep_original_dpi:
+                target_data: int | str | None = _ORIGINAL_DPI_SETTING
+            else:
+                target_data = opts.target_dpi
+            self._set_combo_by_data(self.compress_target_dpi_combo, target_data)
+
+            self._set_combo_by_data(self.compress_codec_combo, opts.resolution_codec)
+            self.compress_grayscale_checkbox.setChecked(opts.grayscale)
+            self.compress_universal_jpeg_checkbox.setChecked(opts.universal_jpeg)
+            self.force_mrc_checkbox.setChecked(not opts.never_inflate)
+            self.compress_preserve_first_page_checkbox.setChecked(
+                opts.preserve_first_page
+            )
+            self.compress_page_range_input.setText(opts.page_range or "")
+            self.compress_skip_page_range_input.setText(opts.skip_page_range or "")
+
+            has_enh = opts.enhancement is not None
+            self.compress_enhance_group.setChecked(has_enh)
+            self._compress_enhance_body.setVisible(has_enh)
+            if opts.enhancement is not None:
+                self._apply_compress_enhance_config(opts.enhancement)
+                matched_cenh: PresetName | None = None
+                for key, preset_cfg in PRESETS.items():
+                    if (
+                        preset_cfg.page_lightness == opts.enhancement.page_lightness
+                        and preset_cfg.text_darkness == opts.enhancement.text_darkness
+                        and preset_cfg.flatten_shadows
+                        == opts.enhancement.flatten_shadows
+                        and preset_cfg.shadow_strength
+                        == opts.enhancement.shadow_strength
+                    ):
+                        matched_cenh = key
+                        break
+                self._set_active_compress_enhance_preset(matched_cenh)
+            else:
+                self._set_active_compress_enhance_preset(None)
+            self._sync_compress_strategy_visibility()
+        finally:
+            self._updating_controls = False
+
+    def edit_queue_job(self, index: int) -> bool:
+        """Load the queued job at ``index`` into the editor for tweaking."""
+        if self.is_busy or not (0 <= index < len(self._queue_jobs)):
+            return False
+        job = self._queue_jobs[index]
+        already_open = (
+            self._document_path is not None
+            and self._document_path.resolve() == job.input_path.resolve()
+        )
+        if not already_open:
+            if not self.open_document(job.input_path, password=job.password):
+                return False
+            if self._document_password is not None:
+                job.password = self._document_password
+
+        if job.mode == "enhance" and job.export_options is not None:
+            self._apply_enhance_options_to_ui(job.export_options)
+            self.set_active_mode("enhance")
+        elif job.mode == "compress" and job.compression_options is not None:
+            self._apply_compress_options_to_ui(job.compression_options)
+            self.set_active_mode("compress")
+        self._schedule_preview_update(immediate=True)
+        self.statusBar().showMessage(
+            f"Loaded queued settings for {job.input_path.name} — tweak and click "
+            f"'Update Queue'."
+        )
+        return True
+
+    def edit_selected_queue_job(self) -> bool:
+        """Load the currently selected job in the Queue list for tweaking."""
+        return self.edit_queue_job(self.queue_list.currentRow())
+
+    def remove_selected_queue_job(self) -> bool:
+        """Remove the currently selected job from the batch queue."""
+        row = self.queue_list.currentRow()
+        if self.is_busy or not (0 <= row < len(self._queue_jobs)):
+            return False
+        removed = self._queue_jobs.pop(row)
+        next_row = min(row, len(self._queue_jobs) - 1) if self._queue_jobs else None
+        self._refresh_queue_list(select_row=next_row)
+        self.statusBar().showMessage(f"Removed {removed.input_path.name} from queue.")
+        return True
+
+    def clear_done_queue_jobs(self) -> int:
+        """Remove all ``done`` and ``discarded`` jobs from the queue."""
+        if self.is_busy:
+            return 0
+        before = len(self._queue_jobs)
+        self._queue_jobs = [
+            job for job in self._queue_jobs if job.status not in ("done", "discarded")
+        ]
+        removed = before - len(self._queue_jobs)
+        self._refresh_queue_list()
+        if removed:
+            self.statusBar().showMessage(f"Cleared {removed} finished job(s).")
+        return removed
+
+    def clear_queue(self) -> None:
+        """Remove all jobs from the batch queue."""
+        if self.is_busy:
+            return
+        self._queue_jobs.clear()
+        self._refresh_queue_list()
+        self.statusBar().showMessage("Cleared batch queue.")
+
+    def save_queue_to_file(self, path: Path) -> bool:
+        """Persist the current queue to ``path`` as JSON (omitting passwords)."""
+        try:
+            save_queue_json(self._queue_jobs, path)
+        except Exception as exc:  # noqa: BLE001
+            self._show_error("Save Queue Failed", str(exc))
+            return False
+        self.statusBar().showMessage(
+            f"Saved {len(self._queue_jobs)} queued job(s) to {path.name}."
+        )
+        return True
+
+    def load_queue_from_file(self, path: Path) -> bool:
+        """Load queued jobs from a JSON file, updating duplicates in place."""
+        if self.is_busy:
+            return False
+        try:
+            loaded = load_queue_json(path)
+        except Exception as exc:  # noqa: BLE001
+            self._show_error("Load Queue Failed", str(exc))
+            return False
+
+        for job in loaded:
+            existing_idx = self._find_queue_index(job.input_path)
+            if existing_idx is not None:
+                job.password = self._queue_jobs[existing_idx].password
+                self._queue_jobs[existing_idx] = job
+            else:
+                self._queue_jobs.append(job)
+        self._refresh_queue_list()
+        self.statusBar().showMessage(
+            f"Loaded {len(loaded)} job(s) from {path.name} "
+            f"({len(self._queue_jobs)} total in queue)."
+        )
+        return True
+
+    def _on_save_queue_clicked(self) -> None:
+        if not self._queue_jobs or self.is_busy:
+            return
+        start_dir = self._last_open_dir or str(self._queue_jobs[0].input_path.parent)
+        selected, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save Queue",
+            str(Path(start_dir) / "dark_pdf_queue.json"),
+            "JSON Files (*.json)",
+        )
+        if selected:
+            out_path = Path(selected)
+            if out_path.suffix.lower() != ".json":
+                out_path = out_path.with_suffix(".json")
+            self.save_queue_to_file(out_path)
+
+    def _on_load_queue_clicked(self) -> None:
+        if self.is_busy:
+            return
+        selected, _ = QFileDialog.getOpenFileName(
+            self,
+            "Load Queue",
+            self._last_open_dir,
+            "JSON Files (*.json);;All Files (*)",
+        )
+        if selected:
+            self.load_queue_from_file(Path(selected))
+
+    def trigger_run_queue(self, *, confirm_overwrite: bool = True) -> bool:
+        """Start sequential execution of all runnable jobs in the batch queue.
+
+        Args:
+            confirm_overwrite: When ``True``, prompt once before running if any
+                target output PDF already exists on disk.
+
+        Returns:
+            ``True`` if the background queue worker started, ``False`` otherwise.
+        """
+        if self.is_busy:
+            return False
+        runnable: list[tuple[int, QueueJob]] = [
+            (idx, job) for idx, job in enumerate(self._queue_jobs) if job.is_runnable
+        ]
+        if not runnable:
+            self.statusBar().showMessage("No pending jobs to run in the queue.")
+            return False
+
+        if confirm_overwrite:
+            existing_outputs = [
+                job.output_path.name
+                for _idx, job in runnable
+                if job.output_path.exists()
+            ]
+            if existing_outputs:
+                preview_names = "\n".join(f"• {name}" for name in existing_outputs[:6])
+                if len(existing_outputs) > 6:
+                    preview_names += f"\n… and {len(existing_outputs) - 6} more"
+                reply = QMessageBox.question(
+                    self,
+                    "Overwrite Existing Files?",
+                    f"{len(existing_outputs)} output file(s) already exist and may be "
+                    f"overwritten:\n\n{preview_names}\n\nContinue?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.Yes,
+                )
+                if reply != QMessageBox.StandardButton.Yes:
+                    return False
+
+        max_size_pct: float | None = (
+            float(self.queue_max_size_spinbox.value())
+            if self.queue_discard_checkbox.isChecked()
+            else None
+        )
+        self._queue_run_total = len(runnable)
+        self._queue_run_completed = 0
+
+        worker = PdfQueueWorker(runnable, max_size_percent=max_size_pct)
+        worker.signals.job_started.connect(self._on_queue_job_started)
+        worker.signals.job_progress.connect(self._on_queue_job_progress)
+        worker.signals.job_finished.connect(self._on_queue_job_finished)
+        worker.signals.queue_finished.connect(self._on_queue_finished)
+        self._active_queue_worker = worker
+
+        self.queue_status_label.setText(
+            f"Starting queue ({self._queue_run_total} book(s))..."
+        )
+        self.queue_status_label.show()
+        self.queue_progress_bar.setMaximum(100)
+        self.queue_progress_bar.setValue(0)
+        self.queue_progress_bar.show()
+        self.queue_cancel_button.setEnabled(True)
+        self.queue_cancel_button.show()
+        self._update_navigation_state()
+
+        self.statusBar().showMessage(
+            f"Running batch queue ({self._queue_run_total} book(s))..."
+        )
+        self._thread_pool.start(worker)
+        return True
+
+    def cancel_queue(self) -> None:
+        """Request cooperative cancellation of the currently running batch queue."""
+        if self._active_queue_worker is None:
+            return
+        self.queue_cancel_button.setEnabled(False)
+        self.queue_status_label.setText("Cancelling queue...")
+        self.statusBar().showMessage("Cancelling batch queue...")
+        self._active_queue_worker.cancel()
+
+    def _on_queue_job_started(self, job_index: int) -> None:
+        if 0 <= job_index < len(self._queue_jobs):
+            job = self._queue_jobs[job_index]
+            job.status = "running"
+            job.detail = ""
+            self._refresh_queue_list(select_row=job_index)
+            book_num = self._queue_run_completed + 1
+            self.queue_status_label.setText(
+                f"Book {book_num}/{self._queue_run_total}: {job.input_path.name}"
+            )
+            self.queue_progress_bar.setValue(0)
+            self.statusBar().showMessage(
+                f"Queue [{book_num}/{self._queue_run_total}] "
+                f"Processing {job.input_path.name}..."
+            )
+        self.queue_job_started.emit(job_index)
+
+    def _on_queue_job_progress(
+        self, job_index: int, completed: int, total: int
+    ) -> None:
+        self.queue_progress_bar.setMaximum(max(1, total))
+        self.queue_progress_bar.setValue(completed)
+        if 0 <= job_index < len(self._queue_jobs):
+            name = self._queue_jobs[job_index].input_path.name
+            book_num = self._queue_run_completed + 1
+            self.queue_status_label.setText(
+                f"Book {book_num}/{self._queue_run_total}: {name} "
+                f"(page {completed}/{total})"
+            )
+
+    def _on_queue_job_finished(self, job_index: int, status: str, detail: str) -> None:
+        self._queue_run_completed += 1
+        if 0 <= job_index < len(self._queue_jobs):
+            job = self._queue_jobs[job_index]
+            job.status = cast(QueueJobStatus, status)
+            job.detail = detail
+            self._refresh_queue_list(select_row=job_index)
+        self.queue_job_finished.emit(job_index, status, detail)
+
+    def _on_queue_finished(
+        self, done: int, discarded: int, failed: int, canceled: int
+    ) -> None:
+        self._active_queue_worker = None
+        self.queue_status_label.hide()
+        self.queue_progress_bar.hide()
+        self.queue_cancel_button.hide()
+        self._update_navigation_state()
+
+        parts: list[str] = [f"{done} done"]
+        if discarded:
+            parts.append(f"{discarded} discarded")
+        if failed:
+            parts.append(f"{failed} failed")
+        if canceled:
+            parts.append(f"{canceled} canceled")
+        summary = "Queue finished: " + ", ".join(parts) + "."
+        self.statusBar().showMessage(summary)
+        self.queue_finished.emit(done, discarded, failed, canceled)
+
     def go_to_page(self, page_number: int) -> None:
         """Navigate to a 1-based ``page_number`` in the open document."""
         if self._doc is None:
@@ -2084,6 +2774,7 @@ class MainWindow(QMainWindow):
         self.mode_tabs.tabBar().setEnabled(not busy)
 
         self.export_button.setEnabled(has_doc and not busy)
+        self.add_enhance_queue_button.setEnabled(has_doc and not busy)
         self.dpi_combo.setEnabled(not busy)
         self.compression_combo.setEnabled(not busy)
         self.auto_grayscale_checkbox.setEnabled(not busy)
@@ -2092,6 +2783,7 @@ class MainWindow(QMainWindow):
         self.skip_page_range_input.setEnabled(has_doc and not busy)
 
         self.compress_button.setEnabled(has_doc and not busy)
+        self.add_compress_queue_button.setEnabled(has_doc and not busy)
         self.compress_strategy_combo.setEnabled(not busy)
         for btn in self.compress_preset_buttons.values():
             btn.setEnabled(not busy)
@@ -2108,18 +2800,25 @@ class MainWindow(QMainWindow):
         self.compress_page_range_input.setEnabled(has_doc and not busy)
         self.compress_skip_page_range_input.setEnabled(has_doc and not busy)
 
+        self._sync_queue_add_buttons()
+        self._update_queue_controls()
+
     def _on_save_shortcut(self) -> None:
+        if self.mode_tabs.currentIndex() == 2:
+            return
         if self.active_mode == "compress":
             self.trigger_compress()
         else:
             self.trigger_export()
 
-    def _on_mode_tab_changed(self, _index: int) -> None:
+    def _on_mode_tab_changed(self, index: int) -> None:
         if self._updating_controls:
             return
-        self._update_dpi_display()
-        if self._doc is not None:
-            self._schedule_preview_update(immediate=True)
+        if index in (0, 1):
+            self._last_edit_mode = "compress" if index == 1 else "enhance"
+            self._update_dpi_display()
+            if self._doc is not None:
+                self._schedule_preview_update(immediate=True)
 
     def _on_compress_strategy_changed(self, _index: int) -> None:
         self._sync_compress_strategy_visibility()
@@ -2295,10 +2994,13 @@ class MainWindow(QMainWindow):
             self._active_export_worker.cancel()
         if self._active_compress_worker is not None:
             self._active_compress_worker.cancel()
+        if self._active_queue_worker is not None:
+            self._active_queue_worker.cancel()
         self._thread_pool.waitForDone(5000)
         self._active_preview_workers.clear()
         self._active_export_worker = None
         self._active_compress_worker = None
+        self._active_queue_worker = None
         self._close_document()
         super().closeEvent(event)
 

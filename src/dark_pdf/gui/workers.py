@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
 import threading
+from dataclasses import replace
 from pathlib import Path
 
 import cv2
@@ -20,6 +23,7 @@ from dark_pdf.compressor import (
     preview_compress_page,
 )
 from dark_pdf.enhancer import EnhancementConfig, RGBImage, enhance_page_image
+from dark_pdf.gui.queue_model import QueueJob
 from dark_pdf.pipeline import ExportCancelledError, ExportOptions, enhance_pdf
 
 
@@ -299,3 +303,162 @@ class PdfCompressWorker(QRunnable):
 
     def _on_progress(self, completed: int, total: int) -> None:
         self.signals.progress.emit(completed, total)
+
+
+def _format_size_short(num_bytes: int) -> str:
+    """Format a byte count compactly for queue status details."""
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024.0:.0f} KB"
+    return f"{num_bytes / (1024.0 * 1024.0):.1f} MB"
+
+
+class QueueWorkerSignals(QObject):
+    """Signals emitted by :class:`PdfQueueWorker`."""
+
+    job_started = Signal(int)
+    job_progress = Signal(int, int, int)
+    job_finished = Signal(int, str, str)
+    queue_finished = Signal(int, int, int, int)
+
+
+class PdfQueueWorker(QRunnable):
+    """Runs queued enhance/compress PDF jobs sequentially off the UI thread."""
+
+    def __init__(
+        self,
+        jobs: list[tuple[int, QueueJob]],
+        *,
+        max_size_percent: float | None = None,
+    ) -> None:
+        super().__init__()
+        self.setAutoDelete(False)
+        self.signals = QueueWorkerSignals()
+        self._jobs = jobs
+        self._max_size_percent = max_size_percent
+        self._cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        """Request cooperative cancellation of the active job and queue."""
+        self._cancel_event.set()
+
+    def run(self) -> None:
+        """Execute queued jobs in order and emit per-job and summary signals."""
+        done_count = 0
+        discarded_count = 0
+        failed_count = 0
+        canceled_count = 0
+
+        for job_index, job in self._jobs:
+            if self._cancel_event.is_set():
+                break
+
+            self.signals.job_started.emit(job_index)
+            if not job.input_path.is_file():
+                failed_count += 1
+                self.signals.job_finished.emit(
+                    job_index,
+                    "failed",
+                    f"Source PDF not found: {job.input_path.name}",
+                )
+                continue
+
+            tmp_path: Path | None = None
+            try:
+                orig_bytes = job.input_path.stat().st_size
+                job.output_path.parent.mkdir(parents=True, exist_ok=True)
+                fd, raw_tmp = tempfile.mkstemp(
+                    prefix=".darkpdf_queue_",
+                    suffix=".pdf",
+                    dir=str(job.output_path.parent),
+                )
+                os.close(fd)
+                tmp_path = Path(raw_tmp)
+
+                def _on_page_progress(
+                    completed: int,
+                    total: int,
+                    idx: int = job_index,
+                ) -> None:
+                    self.signals.job_progress.emit(idx, completed, total)
+
+                if job.mode == "enhance" and job.export_options is not None:
+                    opts = replace(
+                        job.export_options,
+                        discard_if_larger=False,
+                        max_output_ratio=None,
+                    )
+                    enhance_pdf(
+                        job.input_path,
+                        tmp_path,
+                        opts,
+                        password=job.password,
+                        progress_callback=_on_page_progress,
+                        is_cancelled=self._cancel_event.is_set,
+                    )
+                elif job.mode == "compress" and job.compression_options is not None:
+                    copts = replace(
+                        job.compression_options,
+                        discard_if_larger=False,
+                        max_output_ratio=None,
+                    )
+                    compress_pdf(
+                        job.input_path,
+                        tmp_path,
+                        copts,
+                        password=job.password,
+                        progress_callback=_on_page_progress,
+                        is_cancelled=self._cancel_event.is_set,
+                    )
+                else:
+                    raise ValueError(f"Invalid queue job configuration: {job.mode!r}")
+
+                out_bytes = tmp_path.stat().st_size
+                ratio_pct = (out_bytes / orig_bytes) * 100.0 if orig_bytes > 0 else 0.0
+                size_span = (
+                    f"{_format_size_short(orig_bytes)} → "
+                    f"{_format_size_short(out_bytes)}"
+                )
+
+                if (
+                    self._max_size_percent is not None
+                    and orig_bytes > 0
+                    and ratio_pct > self._max_size_percent
+                ):
+                    tmp_path.unlink(missing_ok=True)
+                    tmp_path = None
+                    discarded_count += 1
+                    self.signals.job_finished.emit(
+                        job_index,
+                        "discarded",
+                        f"{ratio_pct:.0f}% > {self._max_size_percent:.0f}% "
+                        f"({size_span})",
+                    )
+                else:
+                    os.replace(tmp_path, job.output_path)
+                    tmp_path = None
+                    done_count += 1
+                    delta_pct = ratio_pct - 100.0
+                    self.signals.job_finished.emit(
+                        job_index,
+                        "done",
+                        f"{delta_pct:+.0f}% ({size_span})",
+                    )
+            except ExportCancelledError:
+                if tmp_path is not None:
+                    tmp_path.unlink(missing_ok=True)
+                canceled_count += 1
+                self.signals.job_finished.emit(
+                    job_index,
+                    "canceled",
+                    "Canceled by user",
+                )
+                break
+            except Exception as exc:  # noqa: BLE001
+                if tmp_path is not None:
+                    tmp_path.unlink(missing_ok=True)
+                failed_count += 1
+                self.signals.job_finished.emit(job_index, "failed", str(exc))
+
+        self.signals.queue_finished.emit(
+            done_count, discarded_count, failed_count, canceled_count
+        )
