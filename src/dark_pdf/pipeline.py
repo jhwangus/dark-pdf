@@ -78,6 +78,11 @@ class ExportOptions:
         compression: Output image compression mode (default ``"match"``).
         auto_grayscale: When ``True``, automatically encode monochrome pages as
             1-channel grayscale even when ``enhancement.grayscale`` is ``False``.
+        discard_if_larger: When ``True``, discard the generated output PDF
+            without writing ``output_path`` if its byte size is greater than
+            or equal to the input PDF size.
+        preserve_first_page: When ``True`` and the PDF has more than one page,
+            copy page 1 (book cover) verbatim without enhancement.
     """
 
     dpi: int | None = None
@@ -85,6 +90,8 @@ class ExportOptions:
     page_range: str | None = None
     compression: CompressionMode = "match"
     auto_grayscale: bool = True
+    discard_if_larger: bool = False
+    preserve_first_page: bool = False
 
     def __post_init__(self) -> None:
         """Validate export options.
@@ -105,15 +112,17 @@ class ExportOptions:
 def parse_page_range(spec: str | None, page_count: int) -> frozenset[int]:
     """Parse a 1-based page-range expression into 0-based page indices.
 
-    Accepts comma-separated page numbers and inclusive ranges such as
-    ``"1, 3-5, 8"``. ``None`` or whitespace-only input selects all pages.
+    Accepts comma-separated page numbers, inclusive ranges, and open-ended or
+    open-beginning ranges such as ``"1, 3-5, 8"``, ``"-10"`` (pages 1..10), or
+    ``"2-"`` (pages 2..last). ``None`` or whitespace-only input selects all
+    pages.
 
     Args:
         spec: 1-based page-range string or ``None``.
         page_count: Total number of pages in the document (must be >= 0).
 
     Returns:
-        Frozen set of 0-based page indices to enhance.
+        Frozen set of 0-based page indices to process.
 
     Raises:
         ValueError: If ``spec`` is malformed, contains reversed bounds, or
@@ -138,21 +147,32 @@ def parse_page_range(spec: str | None, page_count: int) -> frozenset[int]:
 
         if "-" in token:
             bounds = token.split("-")
-            if len(bounds) != 2 or not bounds[0].strip() or not bounds[1].strip():
+            if len(bounds) != 2:
                 raise ValueError(
                     f"Invalid page range {spec!r}: malformed range {token!r}."
                 )
-            start = _parse_positive_int(bounds[0].strip(), spec)
-            end = _parse_positive_int(bounds[1].strip(), spec)
-            if start > end:
+            raw_start = bounds[0].strip()
+            raw_end = bounds[1].strip()
+            if not raw_start and not raw_end:
                 raise ValueError(
-                    f"Invalid page range {spec!r}: range start {start} exceeds "
-                    f"end {end}."
+                    f"Invalid page range {spec!r}: malformed range {token!r}."
+                )
+            start = _parse_positive_int(raw_start, spec) if raw_start else 1
+            end = _parse_positive_int(raw_end, spec) if raw_end else page_count
+            if start > page_count:
+                raise ValueError(
+                    f"Invalid page range {spec!r}: page {start} exceeds document "
+                    f"page count ({page_count})."
                 )
             if end > page_count:
                 raise ValueError(
                     f"Invalid page range {spec!r}: page {end} exceeds document "
                     f"page count ({page_count})."
+                )
+            if start > end:
+                raise ValueError(
+                    f"Invalid page range {spec!r}: range start {start} exceeds "
+                    f"end {end}."
                 )
             selected.update(range(start - 1, end))
         else:
@@ -361,6 +381,9 @@ def is_mrc_page(doc: pymupdf.Document, page: pymupdf.Page) -> bool:
             return True
         mask_key = doc.xref_get_key(xref, "Mask")
         if mask_key[0] == "xref":
+            return True
+        image_mask_key = doc.xref_get_key(xref, "ImageMask")
+        if image_mask_key[1] == "true":
             return True
     return False
 
@@ -728,7 +751,26 @@ def _check_cancelled(is_cancelled: CancelCheck | None) -> None:
         raise ExportCancelledError("PDF export was cancelled.")
 
 
-def enhance_pdf(
+@dataclass(frozen=True, slots=True)
+class EnhanceResult:
+    """Outcome summary returned by :func:`enhance_pdf_with_result`.
+
+    Attributes:
+        input_path: Resolved path to the source PDF.
+        output_path: Resolved destination path for the enhanced PDF.
+        input_bytes: Byte size of ``input_path``.
+        output_bytes: Byte size of the generated output PDF (even when discarded).
+        discarded: ``True`` when ``discard_if_larger`` dropped the output file.
+    """
+
+    input_path: Path
+    output_path: Path
+    input_bytes: int
+    output_bytes: int
+    discarded: bool = False
+
+
+def enhance_pdf_with_result(
     input_path: Path | str,
     output_path: Path | str,
     options: ExportOptions | None = None,
@@ -736,7 +778,7 @@ def enhance_pdf(
     password: str | None = None,
     progress_callback: ProgressCallback | None = None,
     is_cancelled: CancelCheck | None = None,
-) -> Path:
+) -> EnhanceResult:
     """Render, enhance, and atomically write an enhanced copy of a PDF.
 
     The source PDF is never modified. Preserves existing selectable text as an
@@ -747,7 +789,7 @@ def enhance_pdf(
     Args:
         input_path: Path to the source PDF file.
         output_path: Destination path for the enhanced PDF file.
-        options: Optional export configuration; defaults to 200 DPI and
+        options: Optional export configuration; defaults to original DPI and
             default enhancement parameters.
         password: Optional password used to unlock encrypted input PDFs.
             Exported PDFs are always saved unlocked.
@@ -757,7 +799,7 @@ def enhance_pdf(
             returning ``True`` aborts export cleanly and removes temp files.
 
     Returns:
-        Resolved path to the newly written enhanced PDF.
+        :class:`EnhanceResult` with input/output sizes and discard status.
 
     Raises:
         FileNotFoundError: If ``input_path`` does not exist.
@@ -779,11 +821,14 @@ def enhance_pdf(
             "Output path must be different from input path to protect the original PDF."
         )
 
+    input_bytes = src.stat().st_size
     src_doc = open_pdf(src, password=password)
     tmp_path: Path | None = None
     try:
         total_pages = len(src_doc)
         pages_to_enhance = parse_page_range(opts.page_range, total_pages)
+        if opts.preserve_first_page and total_pages > 1:
+            pages_to_enhance = pages_to_enhance - {0}
         _check_cancelled(is_cancelled)
 
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -996,7 +1041,14 @@ def enhance_pdf(
                 executor.shutdown(wait=True, cancel_futures=True)
 
         _check_cancelled(is_cancelled)
-        os.replace(tmp_path, dst)
+        tmp_bytes = tmp_path.stat().st_size
+        discarded = opts.discard_if_larger and tmp_bytes >= input_bytes
+        if discarded:
+            tmp_path.unlink(missing_ok=True)
+            output_bytes = tmp_bytes
+        else:
+            os.replace(tmp_path, dst)
+            output_bytes = dst.resolve().stat().st_size
     except BaseException:
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
@@ -1005,4 +1057,35 @@ def enhance_pdf(
         src_doc.close()
         pymupdf.TOOLS.store_shrink(100)
 
-    return dst.resolve()
+    return EnhanceResult(
+        input_path=src.resolve(),
+        output_path=dst.resolve(),
+        input_bytes=input_bytes,
+        output_bytes=output_bytes,
+        discarded=discarded,
+    )
+
+
+def enhance_pdf(
+    input_path: Path | str,
+    output_path: Path | str,
+    options: ExportOptions | None = None,
+    *,
+    password: str | None = None,
+    progress_callback: ProgressCallback | None = None,
+    is_cancelled: CancelCheck | None = None,
+) -> Path:
+    """Render, enhance, and atomically write an enhanced copy of a PDF.
+
+    Wrapper around :func:`enhance_pdf_with_result` that returns the resolved
+    output path.
+    """
+    result = enhance_pdf_with_result(
+        input_path,
+        output_path,
+        options,
+        password=password,
+        progress_callback=progress_callback,
+        is_cancelled=is_cancelled,
+    )
+    return result.output_path

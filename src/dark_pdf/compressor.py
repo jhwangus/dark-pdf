@@ -163,6 +163,18 @@ class CompressionOptions:
         never_inflate: When ``True``, keep any original page untouched if its
             compressed representation would be larger (except when ``grayscale``
             explicitly converts a color page or ``enhancement`` is active).
+        discard_if_larger: When ``True``, discard the generated output PDF
+            without writing ``output_path`` if its byte size exceeds the
+            allowed size threshold (input size, or ``input_bytes *
+            max_output_ratio`` when ``max_output_ratio`` is set).
+        max_output_ratio: Optional maximum allowed ratio of output bytes to
+            input bytes when ``discard_if_larger`` is ``True`` (e.g., ``0.8``
+            discards outputs larger than 80% of the original). ``None``
+            discards when ``output_bytes >= input_bytes``.
+        preserve_first_page: When ``True`` and the PDF has more than one page,
+            copy page 1 (book cover) verbatim without compression or MRC.
+        preserve_photo_pages: When ``True``, copy photo-dominated pages
+            verbatim without downsampling, enhancement, or recompression.
         enhancement: Optional :class:`EnhancementConfig` to whiten backgrounds,
             flatten shadows, and darken text prior to MRC / resolution encoding.
             ``None`` performs pure compression without altering visual tone.
@@ -181,6 +193,10 @@ class CompressionOptions:
     universal_jpeg: bool = False
     page_range: str | None = None
     never_inflate: bool = True
+    discard_if_larger: bool = False
+    max_output_ratio: float | None = None
+    preserve_first_page: bool = False
+    preserve_photo_pages: bool = False
     enhancement: EnhancementConfig | None = None
 
     def __post_init__(self) -> None:
@@ -198,6 +214,10 @@ class CompressionOptions:
         ):
             if val is not None and val <= 0:
                 raise ValueError(f"{field_name} must be a positive integer, got {val}")
+        if self.max_output_ratio is not None and self.max_output_ratio <= 0.0:
+            raise ValueError(
+                f"max_output_ratio must be positive, got {self.max_output_ratio}"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,6 +236,7 @@ class CompressionStats:
     photo_fallback_pages: int = 0
     kept_original_pages: int = 0
     skipped_pages: int = 0
+    discarded: bool = False
 
     @property
     def saved_bytes(self) -> int:
@@ -264,13 +285,16 @@ class CompressionPreviewResult:
     has_mrc_mask: bool
 
 
-def _format_bytes_human(num_bytes: int) -> str:
+def format_bytes_human(num_bytes: int) -> str:
     """Format a byte size cleanly in B, KB, or MB."""
     if num_bytes >= 1024 * 1024:
         return f"{num_bytes / (1024.0 * 1024.0):.2f} MB"
     if num_bytes >= 1024:
         return f"{num_bytes / 1024.0:.1f} KB"
     return f"{num_bytes} B"
+
+
+_format_bytes_human = format_bytes_human
 
 
 def _has_visible_vector_text(page: pymupdf.Page) -> bool:
@@ -616,15 +640,20 @@ def _flat_mrc_worker(
         int | None,
         str,
         bool,
+        bool,
     ],
-) -> tuple[EncodedMrcPage, bool]:
+) -> tuple[EncodedMrcPage | None, bool]:
     """Optionally enhance, segment, and encode a flat scanned page in a worker.
+
+    When ``preserve_photo_pages`` is ``True`` and ``segment_page_mrc`` detects a
+    photo-dominated page, returns ``(None, source_had_color)`` so the caller
+    copies the original page verbatim without recompression.
 
     When enhancement is active and MRC would exceed ``orig_bytes``, falls back
     to encoding the enhanced page in its original single-layer format within the
     original byte budget (picking whichever representation is smaller).
 
-    Returns ``(encoded_mrc_page, source_had_color)``.
+    Returns ``(encoded_mrc_page_or_none, source_had_color)``.
     """
     (
         rgb,
@@ -639,6 +668,7 @@ def _flat_mrc_worker(
         orig_bytes,
         orig_filter,
         never_inflate,
+        preserve_photo_pages,
     ) = args
     source_had_color = not is_monochrome_image(rgb)
     unrot = _unrotate_rgb(rgb, rotation)
@@ -650,6 +680,8 @@ def _flat_mrc_worker(
         layer_dpi=layer_dpi,
         grayscale=grayscale,
     )
+    if preserve_photo_pages and seg.is_photo_fallback:
+        return None, source_had_color
     encoded = encode_mrc_page_layers(
         seg,
         jpeg_quality=jpeg_q,
@@ -1163,6 +1195,8 @@ def compress_pdf(
     try:
         total_pages = len(src_doc)
         pages_to_compress = parse_page_range(opts.page_range, total_pages)
+        if opts.preserve_first_page and total_pages > 1:
+            pages_to_compress = pages_to_compress - {0}
         _check_cancelled(is_cancelled)
 
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -1206,7 +1240,7 @@ def compress_pdf(
                 if item_kind == "flat_mrc":
                     fut, orig_bytes = payload
                     encoded, had_color = fut.result()
-                    if _should_keep_compressed(
+                    if encoded is not None and _should_keep_compressed(
                         encoded.total_bytes,
                         orig_bytes,
                         options=opts,
@@ -1438,6 +1472,7 @@ def compress_pdf(
                             orig_bytes,
                             orig_filter,
                             opts.never_inflate,
+                            opts.preserve_photo_pages,
                         )
                         if executor is not None:
                             mrc_fut = executor.submit(_flat_mrc_worker, worker_args)
@@ -1449,7 +1484,7 @@ def compress_pdf(
                         else:
                             encoded, had_color = _flat_mrc_worker(worker_args)
                             del rgb
-                            if _should_keep_compressed(
+                            if encoded is not None and _should_keep_compressed(
                                 encoded.total_bytes,
                                 orig_bytes,
                                 options=opts,
@@ -1555,7 +1590,19 @@ def compress_pdf(
                 executor.shutdown(wait=True, cancel_futures=True)
 
         _check_cancelled(is_cancelled)
-        os.replace(tmp_path, dst)
+        tmp_bytes = tmp_path.stat().st_size
+        if not opts.discard_if_larger:
+            discarded = False
+        elif opts.max_output_ratio is not None:
+            discarded = tmp_bytes > input_bytes * opts.max_output_ratio
+        else:
+            discarded = tmp_bytes >= input_bytes
+        if discarded:
+            tmp_path.unlink(missing_ok=True)
+            output_bytes = tmp_bytes
+        else:
+            os.replace(tmp_path, dst)
+            output_bytes = dst.resolve().stat().st_size
     except BaseException:
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
@@ -1565,7 +1612,6 @@ def compress_pdf(
         pymupdf.TOOLS.store_shrink(100)
 
     resolved_dst = dst.resolve()
-    output_bytes = resolved_dst.stat().st_size
     return CompressionStats(
         input_path=src.resolve(),
         output_path=resolved_dst,
@@ -1579,6 +1625,7 @@ def compress_pdf(
         photo_fallback_pages=photo_fallback_pages,
         kept_original_pages=kept_original_pages,
         skipped_pages=skipped_pages,
+        discarded=discarded,
     )
 
 
@@ -1637,9 +1684,20 @@ def preview_compress_page(
     src_doc = open_pdf(input_path, password=password)
     try:
         src_page = src_doc[page_index]
+        orig_bytes = detect_page_original_image_bytes(src_doc, src_page)
+
+        if options.preserve_first_page and page_index == 0 and len(src_doc) > 1:
+            rendered = render_page_rgb(src_page, dpi=preview_dpi)
+            return CompressionPreviewResult(
+                preview_rgb=rendered,
+                compressed_bytes=orig_bytes or 0,
+                original_bytes=orig_bytes,
+                detail_label="Preserved (Cover)",
+                has_mrc_mask=False,
+            )
+
         page_kind = classify_page(src_doc, src_page)
         orig_dpi = detect_page_original_dpi(src_page)
-        orig_bytes = detect_page_original_image_bytes(src_doc, src_page)
         rotation = int(src_page.rotation) % 360
 
         mask_for_overlay: NDArray[np.bool_] | None = None
@@ -1704,69 +1762,78 @@ def preview_compress_page(
                     layer_dpi=layer_dpi,
                     grayscale=eff_gray,
                 )
-                encoded = encode_mrc_page_layers(
-                    seg,
-                    jpeg_quality=spec.jpeg_quality,
-                    jpx_db=spec.jpx_db,
-                    grayscale=eff_gray,
-                    universal_jpeg=options.universal_jpeg,
-                )
-                fell_back_orig_format = False
-                if (
-                    eff_enh is not None
-                    and options.never_inflate
-                    and orig_bytes is not None
-                    and orig_bytes > 0
-                    and encoded.total_bytes >= orig_bytes
-                ):
-                    fallback_single = _encode_single_layer_budget(
-                        unrot,
-                        orig_bytes=orig_bytes,
-                        orig_filter=orig_filter,
-                        grayscale=eff_gray,
-                        universal_jpeg=options.universal_jpeg,
-                    )
-                    if fallback_single.total_bytes < encoded.total_bytes:
-                        encoded = fallback_single
-                        fell_back_orig_format = True
-
-                if _should_keep_compressed(
-                    encoded.total_bytes,
-                    orig_bytes,
-                    options=options,
-                    source_had_color=had_color,
-                ):
-                    write_mrc_page_to_pdf(
-                        tmp_doc,
-                        encoded,
-                        mediabox_width=float(src_page.mediabox.width),
-                        mediabox_height=float(src_page.mediabox.height),
-                        rotation=rotation,
-                    )
-                    compressed_bytes = encoded.total_bytes
-                    if fell_back_orig_format:
-                        detail_label = "Original Format (Enhanced)"
-                    elif encoded.is_photo_fallback:
-                        detail_label = f"Photo ({layer_dpi} DPI)"
-                    else:
-                        layers_tag = (
-                            "3-Layer MRC" if encoded.fg is not None else "2-Layer MRC"
-                        )
-                        detail_label = f"{layers_tag} ({mask_dpi}/{layer_dpi} DPI)"
-                        if show_mask_overlay:
-                            # Rotate mask back into visual orientation if page rotated.
-                            vis_mask = seg.mask
-                            if rotation:
-                                vis_mask = np.rot90(
-                                    vis_mask, k=(4 - (rotation // 90)) % 4
-                                )
-                            mask_for_overlay = vis_mask
-                else:
+                if options.preserve_photo_pages and seg.is_photo_fallback:
                     tmp_doc.insert_pdf(
                         src_doc, from_page=page_index, to_page=page_index
                     )
-                    compressed_bytes = orig_bytes or encoded.total_bytes
-                    detail_label = "Kept Original"
+                    compressed_bytes = orig_bytes or 0
+                    detail_label = "Preserved (Photo)"
+                else:
+                    encoded = encode_mrc_page_layers(
+                        seg,
+                        jpeg_quality=spec.jpeg_quality,
+                        jpx_db=spec.jpx_db,
+                        grayscale=eff_gray,
+                        universal_jpeg=options.universal_jpeg,
+                    )
+                    fell_back_orig_format = False
+                    if (
+                        eff_enh is not None
+                        and options.never_inflate
+                        and orig_bytes is not None
+                        and orig_bytes > 0
+                        and encoded.total_bytes >= orig_bytes
+                    ):
+                        fallback_single = _encode_single_layer_budget(
+                            unrot,
+                            orig_bytes=orig_bytes,
+                            orig_filter=orig_filter,
+                            grayscale=eff_gray,
+                            universal_jpeg=options.universal_jpeg,
+                        )
+                        if fallback_single.total_bytes < encoded.total_bytes:
+                            encoded = fallback_single
+                            fell_back_orig_format = True
+
+                    if _should_keep_compressed(
+                        encoded.total_bytes,
+                        orig_bytes,
+                        options=options,
+                        source_had_color=had_color,
+                    ):
+                        write_mrc_page_to_pdf(
+                            tmp_doc,
+                            encoded,
+                            mediabox_width=float(src_page.mediabox.width),
+                            mediabox_height=float(src_page.mediabox.height),
+                            rotation=rotation,
+                        )
+                        compressed_bytes = encoded.total_bytes
+                        if fell_back_orig_format:
+                            detail_label = "Original Format (Enhanced)"
+                        elif encoded.is_photo_fallback:
+                            detail_label = f"Photo ({layer_dpi} DPI)"
+                        else:
+                            layers_tag = (
+                                "3-Layer MRC"
+                                if encoded.fg is not None
+                                else "2-Layer MRC"
+                            )
+                            detail_label = f"{layers_tag} ({mask_dpi}/{layer_dpi} DPI)"
+                            if show_mask_overlay:
+                                # Rotate mask back into visual orientation if rotated.
+                                vis_mask = seg.mask
+                                if rotation:
+                                    vis_mask = np.rot90(
+                                        vis_mask, k=(4 - (rotation // 90)) % 4
+                                    )
+                                mask_for_overlay = vis_mask
+                    else:
+                        tmp_doc.insert_pdf(
+                            src_doc, from_page=page_index, to_page=page_index
+                        )
+                        compressed_bytes = orig_bytes or encoded.total_bytes
+                        detail_label = "Kept Original"
             else:
                 target_dpi = _resolve_resolution_dpi(orig_dpi, options)
                 rgb = render_page_rgb(src_page, target_dpi)

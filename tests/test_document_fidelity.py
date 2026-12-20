@@ -344,7 +344,24 @@ def test_parse_page_range_validation() -> None:
     assert parse_page_range("2-49, 110, 115-399", 400) == expected_multi
     assert parse_page_range(" 2 - 49 ,  110 , 115 \u2013 399 ", 400) == expected_multi
 
-    for bad_spec in ("0", "6", "4-2", "1,,3", "abc", "1-3-5", "1-", "-2"):
+    # Open-beginning ("-3") and open-ended ("2-") ranges.
+    assert parse_page_range("-3", 5) == frozenset({0, 1, 2})
+    assert parse_page_range("2-", 5) == frozenset({1, 2, 3, 4})
+    assert parse_page_range(" -2 , 4- ", 5) == frozenset({0, 1, 3, 4})
+
+    for bad_spec in (
+        "0",
+        "6",
+        "4-2",
+        "1,,3",
+        "abc",
+        "1-3-5",
+        "-",
+        "0-",
+        "-0",
+        "6-",
+        "-6",
+    ):
         with pytest.raises(ValueError):
             parse_page_range(bad_spec, 5)
 
