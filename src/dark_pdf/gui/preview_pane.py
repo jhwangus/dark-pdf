@@ -253,7 +253,7 @@ class SideBySidePreview(QWidget):
 
         header = QLabel(title, container)
         header.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        header.setStyleSheet("font-weight: 600; padding: 2px;")
+        header.setProperty("role", "preview-header")
         layout.addWidget(header)
         layout.addWidget(view, stretch=1)
         return container, header

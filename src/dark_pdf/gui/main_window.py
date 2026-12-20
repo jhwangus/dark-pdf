@@ -68,6 +68,7 @@ from dark_pdf.enhancer import (
     RGBImage,
 )
 from dark_pdf.gui.preview_pane import SideBySidePreview
+from dark_pdf.gui.theme import apply_modern_theme
 from dark_pdf.gui.workers import (
     PdfCompressWorker,
     PdfExportWorker,
@@ -383,6 +384,9 @@ class MainWindow(QMainWindow):
         self.page_spinbox = QSpinBox(self)
         self.page_spinbox.setMinimum(1)
         self.page_spinbox.setMaximum(1)
+        self.page_spinbox.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.page_spinbox.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.page_spinbox.setFixedWidth(56)
         self.page_spinbox.setKeyboardTracking(False)
         self.page_spinbox.valueChanged.connect(self._on_page_spinbox_changed)
         top_bar.addWidget(self.page_spinbox)
@@ -433,6 +437,7 @@ class MainWindow(QMainWindow):
 
         root_layout.addLayout(body, stretch=1)
         self.setCentralWidget(central)
+        apply_modern_theme(self)
         self.statusBar().showMessage("Ready — open or drop a PDF file.")
 
     def _build_sidebar(self) -> QWidget:
@@ -467,7 +472,7 @@ class MainWindow(QMainWindow):
             btn.setToolTip(label)
             btn.setCheckable(True)
             btn.setMinimumWidth(0)
-            btn.setStyleSheet("padding: 3px 6px;")
+            btn.setProperty("role", "preset")
             btn.clicked.connect(
                 lambda _checked=False, name=key: self.apply_preset(name)
             )
@@ -579,6 +584,7 @@ class MainWindow(QMainWindow):
         export_layout.addWidget(self.preserve_first_page_checkbox)
 
         self.export_button = QPushButton("Export PDF...", export_group)
+        self.export_button.setProperty("role", "primary")
         self.export_button.setToolTip(
             "Export enhanced PDF (Ctrl+S). Excluded/skipped pages stay untouched."
         )
@@ -593,6 +599,7 @@ class MainWindow(QMainWindow):
         export_layout.addWidget(self.export_progress_bar)
 
         self.cancel_export_button = QPushButton("Cancel Export", export_group)
+        self.cancel_export_button.setProperty("role", "danger")
         self.cancel_export_button.clicked.connect(self.cancel_export)
         self.cancel_export_button.hide()
         export_layout.addWidget(self.cancel_export_button)
@@ -633,7 +640,7 @@ class MainWindow(QMainWindow):
             btn = QPushButton(plabel, strategy_group)
             btn.setCheckable(True)
             btn.setMinimumWidth(0)
-            btn.setStyleSheet("padding: 3px 6px;")
+            btn.setProperty("role", "preset")
             mrc_spec = MRC_PRESETS[pkey]
             res_spec = RESOLUTION_PRESETS[pkey]
             mask_txt = (
@@ -688,7 +695,7 @@ class MainWindow(QMainWindow):
             ebtn.setCheckable(True)
             ebtn.setMinimumWidth(0)
             ebtn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-            ebtn.setStyleSheet("padding: 3px 4px;")
+            ebtn.setProperty("role", "preset")
             ebtn.clicked.connect(
                 lambda _checked=False, name=ekey: self.apply_compress_enhance_preset(
                     name
@@ -887,6 +894,7 @@ class MainWindow(QMainWindow):
         output_layout.addLayout(out_form)
 
         self.compress_button = QPushButton("Compress PDF...", output_group)
+        self.compress_button.setProperty("role", "primary")
         self.compress_button.setToolTip(
             "Compress PDF (Ctrl+S). Preserves text layers, bookmarks & links."
         )
@@ -901,6 +909,7 @@ class MainWindow(QMainWindow):
         output_layout.addWidget(self.compress_progress_bar)
 
         self.cancel_compress_button = QPushButton("Cancel Compression", output_group)
+        self.cancel_compress_button.setProperty("role", "danger")
         self.cancel_compress_button.clicked.connect(self.cancel_compress)
         self.cancel_compress_button.hide()
         output_layout.addWidget(self.cancel_compress_button)
