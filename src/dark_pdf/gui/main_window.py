@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
     QFormLayout,
-    QFrame,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QInputDialog,
@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
-    QScrollArea,
+    QSizePolicy,
     QSlider,
     QSpinBox,
     QTabWidget,
@@ -466,6 +466,8 @@ class MainWindow(QMainWindow):
             btn = QPushButton(short_label, preset_group)
             btn.setToolTip(label)
             btn.setCheckable(True)
+            btn.setMinimumWidth(0)
+            btn.setStyleSheet("padding: 3px 6px;")
             btn.clicked.connect(
                 lambda _checked=False, name=key: self.apply_preset(name)
             )
@@ -601,12 +603,7 @@ class MainWindow(QMainWindow):
 
     def _build_compress_tab(self) -> QWidget:
         """Build MRC / Resolution PDF compression controls tab."""
-        scroll = QScrollArea(self)
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-
-        tab = QWidget(scroll)
+        tab = QWidget(self)
         layout = QVBoxLayout(tab)
         layout.setContentsMargins(5, 5, 5, 5)
         layout.setSpacing(5)
@@ -618,6 +615,10 @@ class MainWindow(QMainWindow):
         strategy_layout.setSpacing(4)
 
         self.compress_strategy_combo = QComboBox(strategy_group)
+        self.compress_strategy_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.compress_strategy_combo.setMinimumContentsLength(10)
         for strat_key, strat_label in COMPRESS_STRATEGY_LABELS.items():
             self.compress_strategy_combo.addItem(strat_label, strat_key)
         self.compress_strategy_combo.currentIndexChanged.connect(
@@ -625,12 +626,14 @@ class MainWindow(QMainWindow):
         )
         strategy_layout.addWidget(self.compress_strategy_combo)
 
-        preset_row = QHBoxLayout()
-        preset_row.setSpacing(3)
+        preset_grid = QGridLayout()
+        preset_grid.setSpacing(3)
         self.compress_preset_buttons: dict[CompressionPreset, QPushButton] = {}
-        for pkey, plabel in COMPRESS_PRESET_LABELS.items():
+        for idx, (pkey, plabel) in enumerate(COMPRESS_PRESET_LABELS.items()):
             btn = QPushButton(plabel, strategy_group)
             btn.setCheckable(True)
+            btn.setMinimumWidth(0)
+            btn.setStyleSheet("padding: 3px 6px;")
             mrc_spec = MRC_PRESETS[pkey]
             res_spec = RESOLUTION_PRESETS[pkey]
             mask_txt = (
@@ -654,14 +657,14 @@ class MainWindow(QMainWindow):
             btn.clicked.connect(
                 lambda _checked=False, name=pkey: self.apply_compress_preset(name)
             )
-            preset_row.addWidget(btn)
+            preset_grid.addWidget(btn, idx // 2, idx % 2)
             self.compress_preset_buttons[pkey] = btn
-        strategy_layout.addLayout(preset_row)
+        strategy_layout.addLayout(preset_grid)
         layout.addWidget(strategy_group)
 
         # Collapsible optional background cleanup & text darkening group.
         self.compress_enhance_group = QGroupBox(
-            "Background Cleanup & Text Darkening", tab
+            "Background Cleanup && Text Darkening", tab
         )
         self.compress_enhance_group.setCheckable(True)
         self.compress_enhance_group.setChecked(False)
@@ -683,6 +686,9 @@ class MainWindow(QMainWindow):
             ebtn = QPushButton(short_label, self._compress_enhance_body)
             ebtn.setToolTip(elabel)
             ebtn.setCheckable(True)
+            ebtn.setMinimumWidth(0)
+            ebtn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            ebtn.setStyleSheet("padding: 3px 4px;")
             ebtn.clicked.connect(
                 lambda _checked=False, name=ekey: self.apply_compress_enhance_preset(
                     name
@@ -707,7 +713,10 @@ class MainWindow(QMainWindow):
             )
         )
         self.compress_flatten_shadows_checkbox = QCheckBox(
-            "Flatten Shadows / Uneven Lighting", self._compress_enhance_body
+            "Flatten Shadows", self._compress_enhance_body
+        )
+        self.compress_flatten_shadows_checkbox.setToolTip(
+            "Flatten uneven lighting and page shadows."
         )
         self.compress_flatten_shadows_checkbox.toggled.connect(
             self._on_compress_flatten_toggled
@@ -736,6 +745,10 @@ class MainWindow(QMainWindow):
         mrc_form.setSpacing(4)
 
         self.compress_mask_dpi_combo = QComboBox(self.mrc_options_group)
+        self.compress_mask_dpi_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.compress_mask_dpi_combo.setMinimumContentsLength(8)
         for label, dpi_val in MRC_MASK_DPI_OPTIONS:
             self.compress_mask_dpi_combo.addItem(label, dpi_val)
         self.compress_mask_dpi_combo.currentIndexChanged.connect(
@@ -744,6 +757,10 @@ class MainWindow(QMainWindow):
         mrc_form.addRow("Mask DPI:", self.compress_mask_dpi_combo)
 
         self.compress_layer_dpi_combo = QComboBox(self.mrc_options_group)
+        self.compress_layer_dpi_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.compress_layer_dpi_combo.setMinimumContentsLength(8)
         for label, dpi_val in MRC_LAYER_DPI_OPTIONS:
             self.compress_layer_dpi_combo.addItem(label, dpi_val)
         self.compress_layer_dpi_combo.currentIndexChanged.connect(
@@ -778,6 +795,10 @@ class MainWindow(QMainWindow):
         res_form.setSpacing(4)
 
         self.compress_target_dpi_combo = QComboBox(self.resolution_options_group)
+        self.compress_target_dpi_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.compress_target_dpi_combo.setMinimumContentsLength(8)
         for label, val in COMPRESS_TARGET_DPI_OPTIONS:
             self.compress_target_dpi_combo.addItem(label, val)
         self.compress_target_dpi_combo.currentIndexChanged.connect(
@@ -786,6 +807,10 @@ class MainWindow(QMainWindow):
         res_form.addRow("Target DPI:", self.compress_target_dpi_combo)
 
         self.compress_codec_combo = QComboBox(self.resolution_options_group)
+        self.compress_codec_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.compress_codec_combo.setMinimumContentsLength(8)
         for ckey, clabel in RESOLUTION_CODEC_LABELS.items():
             self.compress_codec_combo.addItem(clabel, ckey)
         self.compress_codec_combo.currentIndexChanged.connect(
@@ -882,8 +907,7 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(output_group)
         layout.addStretch(1)
-        scroll.setWidget(tab)
-        return scroll
+        return tab
 
     def _setup_shortcuts(self) -> None:
         """Bind standard window-level keyboard shortcuts."""
@@ -1332,14 +1356,15 @@ class MainWindow(QMainWindow):
         """Add a compact single-row labeled 0-100 percentage slider."""
         row = QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(6)
+        row.setSpacing(5)
         title_label = QLabel(title)
-        title_label.setFixedWidth(96)
+        title_label.setFixedWidth(88)
         slider = QSlider(Qt.Orientation.Horizontal)
         slider.setMinimum(0)
         slider.setMaximum(100)
+        slider.setMinimumWidth(60)
         value_label = QLabel("0%")
-        value_label.setFixedWidth(32)
+        value_label.setFixedWidth(30)
         value_label.setAlignment(
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         )

@@ -397,9 +397,15 @@ def test_gui_skip_page_range_and_compact_sidebar_height(
     assert enhance_tab.sizeHint().height() <= 720
 
     window.set_active_mode("compress")
-    scroll_area = window.mode_tabs.widget(1)
-    assert scroll_area is not None
+    compress_tab = window.mode_tabs.widget(1)
+    assert compress_tab is not None
     assert window._compress_enhance_body.isVisible() is False
+
+    # Verify Compress tab fits cleanly inside the sidebar width & 800px window height.
+    window.compress_enhance_group.setChecked(True)
+    assert compress_tab.width() <= window.mode_tabs.width()
+    assert compress_tab.sizeHint().height() <= 720
+    window.compress_enhance_group.setChecked(False)
 
     # Skip Pages input propagates into options and marks skipped pages in preview.
     window.compress_preserve_first_page_checkbox.setChecked(False)
