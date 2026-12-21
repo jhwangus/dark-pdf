@@ -8,3 +8,6 @@ dist/
 build/
 *.egg-info/
 data/
+.scratch/
+AGENTS.md
+docs/agents/

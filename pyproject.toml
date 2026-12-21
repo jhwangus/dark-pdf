@@ -6,6 +6,8 @@ build-backend = "hatchling.build"
 name = "dark-pdf"
 version = "0.1.0"
 description = "Cross-platform desktop (Windows, macOS, Linux) and CLI tool to lighten PDF page backgrounds, darken text, and compress or convert scans to MRC."
+readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.11"
 dependencies = [
     "PySide6>=6.8.0",
@@ -17,6 +19,11 @@ dependencies = [
 
 [project.scripts]
 dark-pdf = "dark_pdf.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/jhwangus/dark-pdf"
+Repository = "https://github.com/jhwangus/dark-pdf"
+Issues = "https://github.com/jhwangus/dark-pdf/issues"
 
 [dependency-groups]
 dev = [
