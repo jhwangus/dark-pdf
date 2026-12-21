@@ -5,6 +5,7 @@ from __future__ import annotations
 import concurrent.futures
 import io
 import math
+import multiprocessing
 import os
 import tempfile
 from collections.abc import Callable
@@ -903,7 +904,10 @@ def enhance_pdf_with_result(
         chunk_limit = worker_count * 2
 
         executor: concurrent.futures.ProcessPoolExecutor | None = (
-            concurrent.futures.ProcessPoolExecutor(max_workers=worker_count)
+            concurrent.futures.ProcessPoolExecutor(
+                max_workers=worker_count,
+                mp_context=multiprocessing.get_context("spawn"),
+            )
             if use_mp_pool and worker_count > 1
             else None
         )

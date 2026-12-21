@@ -1,6 +1,6 @@
 # Dark PDF
 
-A Windows desktop (PySide6) and CLI tool for lightening dark or yellowed PDF page backgrounds, darkening faint text, compressing PDFs, and converting flat scanned PDFs into Mixed Raster Content (MRC) layers.
+A cross-platform desktop (Windows, macOS, Linux via PySide6) and CLI tool for lightening dark or yellowed PDF page backgrounds, darkening faint text, compressing PDFs, and converting flat scanned PDFs into Mixed Raster Content (MRC) layers.
 
 All operations are **non-destructive** (source PDFs are never overwritten) and preserve embedded/OCR selectable text layers, bookmarks/TOC, hyperlinks, metadata, page dimensions, and rotations—with zero external binaries required (no Ghostscript or `jbig2enc`).
 
@@ -19,12 +19,13 @@ All operations are **non-destructive** (source PDFs are never overwritten) and p
 
 ## Requirements & Installation
 
+- **Platforms:** Windows 10/11, macOS (Apple Silicon & Intel), and modern Linux (`glibc >= 2.28`, e.g., Ubuntu 22.04+, Fedora, RHEL 9+).
 - **Python:** 3.11+
 - **Dependencies:** `PySide6`, `PyMuPDF`, `OpenCV`, `Pillow`, `NumPy`
 
-### Using `uv` (Recommended)
+### Using `uv` (Recommended — Windows, macOS, Linux)
 
-```powershell
+```sh
 # Clone and install into a local virtual environment
 uv sync
 
@@ -34,17 +35,29 @@ uv run dark-pdf --help
 
 To make `dark-pdf` available from any directory on your machine:
 
-```powershell
+```sh
 uv tool install --editable .
 ```
 
 ### Using `venv` + `pip`
 
 ```powershell
+# Windows (PowerShell)
 python -m venv .venv
 .venv\Scripts\Activate.ps1
 pip install -e .
 ```
+
+```sh
+# macOS / Linux
+python3 -m venv .venv
+. .venv/bin/activate
+pip install -e .
+```
+
+### Linux Notes
+- **CLI-only / headless servers:** `PySide6` is imported lazily only when launching the GUI, so all CLI commands (`dark-pdf <file>`, `compress`, `mrc`, `inspect`) run cleanly without a display server.
+- **Desktop GUI on Linux:** Ensure standard Qt/GL libraries are installed (e.g., on Ubuntu/Debian: `sudo apt install libegl1 libgl1 libxkbcommon-x11-0 libxcb-cursor0`).
 
 ---
 
@@ -130,13 +143,14 @@ dark-pdf inspect "D:\Books" --recursive --json
 ## Development & Testing
 
 ```powershell
-# Run the test suite
-.venv\Scripts\pytest.exe
-
-# Lint and format checks
+# Windows (PowerShell)
+$env:QT_QPA_PLATFORM='offscreen'; .venv\Scripts\pytest.exe
 .venv\Scripts\ruff.exe check src tests
 .venv\Scripts\ruff.exe format --check src tests
-
-# Strict type checking
 .venv\Scripts\mypy.exe src tests
+```
+
+```sh
+# macOS / Linux (POSIX shell)
+sh scripts/check_posix.sh
 ```

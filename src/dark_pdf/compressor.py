@@ -6,6 +6,7 @@ import concurrent.futures
 import contextlib
 import io
 import math
+import multiprocessing
 import os
 import tempfile
 from dataclasses import dataclass, replace
@@ -1224,7 +1225,10 @@ def compress_pdf(
         chunk_limit = worker_count * 2
 
         executor: concurrent.futures.ProcessPoolExecutor | None = (
-            concurrent.futures.ProcessPoolExecutor(max_workers=worker_count)
+            concurrent.futures.ProcessPoolExecutor(
+                max_workers=worker_count,
+                mp_context=multiprocessing.get_context("spawn"),
+            )
             if use_mp_pool
             else None
         )

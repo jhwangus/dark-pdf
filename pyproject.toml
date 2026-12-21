@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "dark-pdf"
 version = "0.1.0"
-description = "Windows desktop and CLI tool to lighten PDF page backgrounds and darken text."
+description = "Cross-platform desktop (Windows, macOS, Linux) and CLI tool to lighten PDF page backgrounds, darken text, and compress or convert scans to MRC."
 requires-python = ">=3.11"
 dependencies = [
     "PySide6>=6.8.0",

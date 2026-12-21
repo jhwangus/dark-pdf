@@ -102,8 +102,16 @@ from dark_pdf.pipeline import (
 
 _PREVIEW_DPI = 150
 _DEBOUNCE_MS = 80
+_SIDEBAR_MIN_WIDTH = 325
+_SIDEBAR_MAX_WIDTH = 380
 _SETTINGS_ORG = "DarkPDF"
 _SETTINGS_APP = "Dark PDF"
+
+
+def _native_shortcut_text(key: QKeySequence.StandardKey | str) -> str:
+    """Format a keyboard shortcut using OS-native text (e.g., Ctrl vs Cmd)."""
+    return QKeySequence(key).toString(QKeySequence.SequenceFormat.NativeText)
+
 
 DPI_OPTIONS: tuple[tuple[str, int | None], ...] = (
     ("Original DPI", None),
@@ -397,7 +405,8 @@ class MainWindow(QMainWindow):
         top_bar.setSpacing(8)
 
         self.open_button = QPushButton("Open PDF...", self)
-        self.open_button.setToolTip("Open PDF (Ctrl+O)")
+        open_key = _native_shortcut_text(QKeySequence.StandardKey.Open)
+        self.open_button.setToolTip(f"Open PDF ({open_key})")
         self.open_button.clicked.connect(self._on_open_clicked)
         top_bar.addWidget(self.open_button)
 
@@ -449,7 +458,8 @@ class MainWindow(QMainWindow):
         top_bar.addWidget(self.zoom_in_button)
 
         self.fit_page_button = QPushButton("Fit Page", self)
-        self.fit_page_button.setToolTip("Fit page to view (Ctrl+0)")
+        fit_key = _native_shortcut_text("Ctrl+0")
+        self.fit_page_button.setToolTip(f"Fit page to view ({fit_key})")
         self.fit_page_button.clicked.connect(self._on_fit_page)
         top_bar.addWidget(self.fit_page_button)
 
@@ -472,12 +482,22 @@ class MainWindow(QMainWindow):
         root_layout.addLayout(body, stretch=1)
         self.setCentralWidget(central)
         apply_modern_theme(self)
+        self._fit_sidebar_width()
         self.statusBar().showMessage("Ready — open or drop a PDF file.")
+
+    def _fit_sidebar_width(self) -> None:
+        """Size sidebar cleanly for platform font metrics without clipping."""
+        hint_w = max(
+            self.mode_tabs.minimumSizeHint().width(),
+            self.mode_tabs.tabBar().sizeHint().width() + 12,
+        )
+        width = max(_SIDEBAR_MIN_WIDTH, min(_SIDEBAR_MAX_WIDTH, hint_w))
+        self.mode_tabs.setFixedWidth(width)
 
     def _build_sidebar(self) -> QWidget:
         """Build tabbed Enhance | Compress | Queue sidebar controls."""
         self.mode_tabs = QTabWidget(self)
-        self.mode_tabs.setFixedWidth(325)
+        self.mode_tabs.setMinimumWidth(_SIDEBAR_MIN_WIDTH)
 
         enhance_tab = self._build_enhance_tab()
         compress_tab = self._build_compress_tab()
@@ -568,6 +588,10 @@ class MainWindow(QMainWindow):
         export_form.setSpacing(4)
 
         self.dpi_combo = QComboBox(export_group)
+        self.dpi_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.dpi_combo.setMinimumContentsLength(10)
         for label, dpi_val in DPI_OPTIONS:
             self.dpi_combo.addItem(label, dpi_val)
         self.set_selected_dpi(None)
@@ -575,6 +599,10 @@ class MainWindow(QMainWindow):
         export_form.addRow("DPI:", self.dpi_combo)
 
         self.compression_combo = QComboBox(export_group)
+        self.compression_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.compression_combo.setMinimumContentsLength(10)
         for mode_key, mode_label in COMPRESSION_LABELS.items():
             self.compression_combo.addItem(mode_label, mode_key)
         self.compression_combo.currentIndexChanged.connect(self._on_compression_changed)
@@ -626,8 +654,9 @@ class MainWindow(QMainWindow):
         self.export_button.setSizePolicy(
             QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed
         )
+        save_key = _native_shortcut_text(QKeySequence.StandardKey.Save)
         self.export_button.setToolTip(
-            "Export enhanced PDF (Ctrl+S). Excluded/skipped pages stay untouched."
+            f"Export enhanced PDF ({save_key}). Excluded/skipped pages stay untouched."
         )
         self.export_button.clicked.connect(self.trigger_export)
         export_actions_row.addWidget(self.export_button, stretch=1)
@@ -955,8 +984,9 @@ class MainWindow(QMainWindow):
         self.compress_button.setSizePolicy(
             QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed
         )
+        save_key = _native_shortcut_text(QKeySequence.StandardKey.Save)
         self.compress_button.setToolTip(
-            "Compress PDF (Ctrl+S). Preserves text layers, bookmarks & links."
+            f"Compress PDF ({save_key}). Preserves text layers, bookmarks & links."
         )
         self.compress_button.clicked.connect(self.trigger_compress)
         compress_actions_row.addWidget(self.compress_button, stretch=1)
