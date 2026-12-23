@@ -69,19 +69,47 @@ Launch the desktop app by running `dark-pdf` with no arguments:
 dark-pdf
 ```
 
-- **Enhance Tab:** Named presets (`Light Cleanup`, `Standard Scan`, `High Contrast`, `Grayscale Print`), Page Lightness / Text Darkness / Shadow Strength sliders, resolution/compression controls, **Preserve first page (book cover)** (checked by default), and optional page ranges (`2-49, 110, 115-399`). Defaults to `<name>_enhanced.pdf`.
+- **Enhance Tab:** Named presets (`Gentle`, `Standard Scan`, `High Contrast`), Page Lightness / Text Darkness / Shadow Strength sliders, `Flatten Shadows` & `Grayscale` toggles, resolution/compression controls, **Preserve first page (book cover)** (checked by default), and optional **Pages** / **Skip** ranges (`2-49, 110, 115-399`). Defaults to `<name>_enhanced.pdf`.
 - **Compress Tab:**
   - **MRC** (default) or **Resolution / Downsample** strategy with `Smallest`, `Balanced`, `Sharpest`, and `Original` presets.
   - Optional **Background Cleanup & Text Darkening** panel (same engine as Enhance).
-  - **MRC Settings:** Text Mask DPI, Background/Foreground DPI, **Show MRC Text Mask** overlay, and **Force MRC even if larger**.
+  - **MRC Settings:** Text Mask DPI, Background/Foreground DPI, **Show MRC Mask** overlay, and **Force MRC**.
   - **Preserve first page (book cover)** (checked by default) keeps page 1 untouched on multi-page PDFs.
   - Defaults Save As to `<name>_mrc.pdf` (MRC strategy) or `<name>_compressed.pdf` (Resolution strategy).
 - **Queue Tab:** Stage multiple PDFs with their tuned Enhance or Compress settings via **Add to Queue** / **Update Queue** (no duplicates; double-click or click **Edit** to tweak any queued book), save/load queues as JSON, enforce an optional **"Discard if > 80% of original"** size guard, and execute sequentially with per-book/per-page progress and cancellation.
-- **Shortcuts:** `Ctrl+O` (Open), `Ctrl+S` (Export/Compress), `Ctrl+0` (Fit Page), `Left` / `Right` (Previous/Next Page), drag-and-drop PDF onto the window.
+- **Shortcuts:** `Ctrl+O` / `⌘O` (Open), `Ctrl+S` / `⌘S` (Export/Compress), `Ctrl+0` / `⌘0` (Fit Page), `Left` / `Right` (Previous/Next Page), drag-and-drop PDF onto the window.
+
+### Why Queue Mode? (Balancing Interactive Tuning & Batch Processing)
+
+Fully automatic batch scripts apply one-size-fits-all settings across an entire folder, which often hurts books with mixed scan quality, colored covers, or photo plates. Conversely, processing books one by one interactively means waiting for each export to finish before opening the next PDF.
+
+**Queue mode** bridges the two: you review and tune each book interactively in a few seconds, stage it in the queue, and run the entire batch unattended when you are ready.
+
+#### Typical Queue Workflow
+1. **Inspect & Preview:** Open a PDF (`Ctrl+O` / `⌘O` or drag-and-drop) and skim representative pages using `Prev` / `Next` / `Prev 10` / `Next 10` or the page box.
+2. **Tune Per-Book Settings:** Pick **Enhance** or **Compress** (MRC or Resolution), adjust presets/sliders using the live side-by-side preview and estimated size delta, and optionally toggle **Show MRC Mask** to check text-vs-background separation.
+3. **Select or Skip Pages:** Use **Pages** and **Skip** to target specific sections or leave photo plates, color illustrations, and covers untouched (e.g., `Skip: 1, 45-52, 210-`). Keep **Preserve first page (book cover)** checked to copy page 1 verbatim on multi-page PDFs.
+4. **Stage the Book:** Click **Add to Queue**. Dark PDF automatically assigns the output filename (`<name>_enhanced.pdf`, `<name>_mrc.pdf`, or `<name>_compressed.pdf`) beside the source file without interrupting you with a Save dialog.
+5. **Accumulate & Refine:** Repeat for additional books. Re-adding an already-queued PDF updates its entry in place (**Update Queue** — no duplicates). In the **Queue (N)** tab, double-click any entry (or click **Edit**) to reload that PDF and its exact queued settings for tweaking.
+6. **Save/Load & Run Unattended:** Optionally use **Save Queue...** / **Load Queue...** to persist a queue as JSON across sessions (PDF passwords are never written to disk). Confirm the **"Discard if > 80% of original"** size guard, then click **Run Queue**. Jobs execute sequentially with per-book and per-page progress; errors on one PDF do not stop later books, **Cancel Queue** stops cleanly leaving remaining books `Pending`, and re-running skips already-finished jobs.
 
 ---
 
 ## CLI Reference
+
+Run `dark-pdf <subcommand> --help` (for example, `dark-pdf mrc --help` or `dark-pdf compress --help`) to view all options for any subcommand.
+
+### Page Range & Skip Calculation (GUI & CLI)
+
+Both GUI (**Pages** / **Skip** / **Preserve first page**) and CLI (`--pages` / `--skip-pages` / `--preserve-first-page`) accept comma-separated 1-based page numbers, inclusive ranges (`2-49, 110, 115-399`), and open bounds (`-10` for pages 1–10, `2-` or `200-` through the last page).
+
+The final set of pages to process is calculated in order:
+1. **Start with included pages** (`Pages` / `--pages`; default: all pages `1..N`).
+2. **Subtract skipped pages** (`Skip` / `--skip-pages`; default: none).
+3. **Exclude page 1** if **Preserve first page (book cover)** / `--preserve-first-page` is enabled and the PDF has more than 1 page.
+4. *(Optional, CLI `mrc` / `compress`)* If `--preserve-photo-pages` is enabled, photo-dominated pages within the remaining set are also kept verbatim.
+
+Every excluded or skipped page is copied verbatim into the output PDF without re-encoding.
 
 ### 1. Enhance a PDF (`dark-pdf <input>`)
 
